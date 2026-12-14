@@ -4164,6 +4164,78 @@ class Store:
                 (sqlite_vec.serialize_float32(query_vec), k))
             return [(r["doc_id"], r["distance"]) for r in cur.fetchall()]
 
+    # A vec0 chunk at or below this fill is a compaction victim. Moving its
+    # rows packs them densely into the newest chunk, so each move frees one
+    # chunk for at most half a chunk of new space: no ping-pong.
+    VEC_COMPACT_MAX_FILL = 0.5
+    _vec_compact_disabled = False
+
+    def compact_vec_index(self, max_rows: int = 8192, *, section=nullcontext) -> int:
+        """Repack sparse vec0 chunks; returns how many vectors were moved.
+
+        vec0 (sqlite-vec) stores vectors in fixed 1024-slot chunks and only
+        ever fills the NEWEST chunk. A delete clears its slot in place, and a
+        chunk is freed only once every slot in it is empty. Chunk churn
+        (re-chunking, reflow, deletes) therefore leaves old chunks mostly
+        empty, and vec_knn is a brute-force scan that reads every chunk's
+        full vector blob, live or not. Measured on the live store
+        2026-12-14: 755 chunks / 773,120 slots holding 256,436 vectors (3.0x),
+        so each recall read 1.19 GB instead of 0.39 GB. Under page-cache
+        pressure that read goes to disk: /api/recall took 7-24 s while the
+        same KNN on a compacted copy took ~1 s (A/B, identical results).
+
+        A move is delete-then-reinsert of a victim chunk's live rows, keeping
+        their rowids, so KNN results do not change. Each victim moves in its
+        own write transaction (<= 1024 rows, well under a second). sqlite-vec
+        before 0.1.9 did not free an emptied chunk; a move there would only
+        add chunks, so a victim that survives its move rolls back and turns
+        compaction off for the rest of the process.
+
+        `section` (index_pending's bulk_section) brackets each victim's write
+        transaction only: the triage read takes no lock, so a dense index
+        costs one small read and never queues for the bulk lock.
+        """
+        if self.read_only or self._vec_compact_disabled:
+            return 0
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT chunk_id, size, validity FROM vec_chunks_chunks "
+                "ORDER BY chunk_id").fetchall()
+        if len(rows) < 2:
+            return 0
+        latest = rows[-1]["chunk_id"]
+        fill = {r["chunk_id"]: (sum(bin(b).count("1") for b in r["validity"]), r["size"])
+                for r in rows}
+        victims = sorted((cid for cid, (live, size) in fill.items()
+                          if cid != latest and live <= size * self.VEC_COMPACT_MAX_FILL),
+                         key=lambda cid: fill[cid][0])
+        moved = 0
+        for cid in victims:
+            if moved + fill[cid][0] > max_rows:
+                break
+            with section(), self._connect(write=True) as db:
+                newest = db.execute("SELECT max(chunk_id) FROM vec_chunks_chunks").fetchone()[0]
+                if cid == newest:
+                    continue          # it became the fill target since triage
+                # Point lookups: a rowid IN (...) on the virtual table would
+                # not use the rowid and could scan every vector.
+                ids = [r[0] for r in db.execute(
+                    "SELECT rowid FROM vec_chunks_rowids WHERE chunk_id=?", (cid,))]
+                vecs = [(i, db.execute("SELECT embedding FROM vec_chunks WHERE rowid=?",
+                                       (i,)).fetchone()[0]) for i in ids]
+                for r in vecs:
+                    db.execute("DELETE FROM vec_chunks WHERE rowid=?", (r[0],))
+                for r in vecs:
+                    db.execute("INSERT INTO vec_chunks(rowid, embedding) VALUES(?,?)",
+                               (r[0], r[1]))
+                if db.execute("SELECT 1 FROM vec_chunks_chunks WHERE chunk_id=?",
+                              (cid,)).fetchone():
+                    type(self)._vec_compact_disabled = True
+                    raise RuntimeError("vec0 did not free an emptied chunk "
+                                       "(sqlite-vec < 0.1.9?); compaction off")
+                moved += len(vecs)
+        return moved
+
     def fts_search(self, query: str, k: int) -> list[tuple[str, float]]:
         match = _fts_match_query(query)
         if not match:

@@ -95,4 +95,14 @@ def index_pending(store, embedder, batch_size: int = 32, *, home: str | None = N
             store.reindex_fts_batch(cap=5000)
     except Exception:  # noqa: BLE001
         log.warning("reindex_fts_batch failed; FTS contextual backfill deferred", exc_info=True)
+    # Repack sparse vec0 chunks (Store.compact_vec_index): vec_knn reads every
+    # chunk, live or not, so churn left recall scanning 3x the vectors it
+    # holds. Bounded per call, and a no-op once the index is dense.
+    if budget is None or not budget.expired():
+        try:
+            moved = store.compact_vec_index(section=bulk_section)
+            if moved:
+                log.info("index_pending: compacted vec index, moved %d vectors", moved)
+        except Exception:  # noqa: BLE001
+            log.warning("compact_vec_index failed; vec compaction deferred", exc_info=True)
     return done
