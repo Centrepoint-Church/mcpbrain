@@ -99,6 +99,11 @@ mcpbrain ships to other users as a **Claude Code plugin + a pip-installable pack
 
 **Chunks and embedding**
 - Measure "too long" as the prefixed passage, `embed.passage_over_window`.
+- Embedding runs at most `embed.PASSAGE_BATCH` passages per ONNX call, one bulk batch at a
+  time; `embed_query` never waits. The ONNX arena never shrinks, so batch size is memory.
+- Drive files spool to disk and extract incrementally. A file contributes at most
+  `FILE_TEXT_CAP` (5M chars, recorded `text_truncated`); listed size > 1 GiB is skipped
+  `too_large`. A skip never deletes existing chunks.
 - `strip_html` is regex-only; a `<head>`/`<title>` ends at its close tag or the
   first `<body`. No bs4. Validate a cleaner change on real mail first.
 - Heal with one-shot markers, never by bumping `CHUNKER_VERSION` /
@@ -112,6 +117,11 @@ mcpbrain ships to other users as a **Claude Code plugin + a pip-installable pack
 **Retrieval**
 - Fusion depth is fixed (`retrieval.FUSION_DEPTH`), independent of `limit`;
   document collapse is a pure post-filter; summed/bonus aggregation measured worse.
+- `[]` from recall means nothing matched; a slow or absent daemon is an error, never `[]`.
+- Search hits are excerpts with a `source` block; full context is `brain_read`
+  scope=document/thread. Gmail stays collapsed per message, not per thread.
+- The vec0 index is compacted by `index_pending`; recall reads through the Store's
+  small read-only pool (keep it small and fixed: per-connection caches add up).
 - An unknown age scores 0.0 recency. Enriched digests stay undated on purpose.
   Three-axis defaults: recency 0.05, importance 0.15, decay 0.0.
 - `brain_search` never expands; only prompt injection does (`retrieval_expand`).

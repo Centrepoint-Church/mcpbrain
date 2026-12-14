@@ -437,3 +437,28 @@ def test_temp_file_removed_when_the_download_fails(spool_dir, small_chunks):
     with pytest.raises(RuntimeError, match="simulated drop"):
         drive.fetch_content(_Drive(data, fail_after=1), _meta("text/plain"))
     assert list(spool_dir.iterdir()) == []
+
+
+def test_sweep_orphan_downloads_removes_only_stale_drive_temp_files(tmp_path):
+    """A daemon killed mid-download skips _spooled's finally; the sweep the
+    daemon runs beside the snapshot sweep removes those files once stale."""
+    import os
+    import time as _time
+
+    from mcpbrain.sync.drive import sweep_orphan_downloads
+
+    old = tmp_path / "mcpbrain-drive-abc.pdf"
+    fresh = tmp_path / "mcpbrain-drive-def.xlsx"
+    other = tmp_path / "mcpbrain-snap-xyz"
+    unrelated = tmp_path / "someone-else.pdf"
+    for f in (old, fresh, unrelated):
+        f.write_bytes(b"x")
+    other.mkdir()
+    past = _time.time() - 7200
+    for f in (old, unrelated, other):
+        os.utime(f, (past, past))
+
+    assert sweep_orphan_downloads(tmp_path, max_age_s=3600) == 1
+    assert not old.exists()
+    assert fresh.exists() and unrelated.exists() and other.exists()
+    assert sweep_orphan_downloads(tmp_path / "missing", max_age_s=3600) == 0

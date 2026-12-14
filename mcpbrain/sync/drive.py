@@ -36,7 +36,9 @@ import logging
 import os
 import tempfile
 import threading
+import time
 import uuid
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -170,6 +172,32 @@ def _spooled(service, fid: str, mime: str = ""):
             os.unlink(path)
         except OSError:
             pass
+
+
+def sweep_orphan_downloads(parent, *, max_age_s: float) -> int:
+    """Remove stale `mcpbrain-drive-*` download files directly under `parent`.
+
+    _spooled deletes its file in a `finally`, which cannot run when the daemon
+    is killed mid-download (the watchdog's os._exit). Without this, a killed
+    download of a large file leaves up to ~1 GiB in the OS temp dir for good.
+    Same contract as backup.sweep_orphan_snapshots: only files older than
+    `max_age_s` (mtime), best-effort, never raises; returns files removed.
+    """
+    parent = Path(parent)
+    try:
+        candidates = list(parent.glob("mcpbrain-drive-*"))
+    except OSError:
+        return 0
+    now = time.time()
+    removed = 0
+    for f in candidates:
+        try:
+            if f.is_file() and not f.is_symlink() and now - f.stat().st_mtime > max_age_s:
+                f.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def _read_bytes(path) -> bytes:

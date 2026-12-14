@@ -669,6 +669,47 @@ Found by auditing why chunks exceeded the embed window and why one owner stayed 
   in script; pathological sheet/file-name length; `/api/recall` BrokenPipe logs a 40-line
   ERROR when the hook times out (pre-existing).
 
+## Recall latency, daemon memory and full-context search (2026-12-14, NOT released)
+
+Found while following up an enrichment drain: every brain_search in the session came back `[]`
+for text that was in the store.
+
+- **Silent empty search** (`958152f0`). `ControlClient.recall` used the tray's 5s timeout and
+  returned `[]` on any failure; brain_search swallowed the rest into `[]`. Recall now waits
+  `TOOL_CALL_TIMEOUT_S` and raises; the MCP dispatch reports a timeout / absent daemon as isError.
+  **`[]` means "nothing matched", never "the daemon did not answer".**
+- **Why recall was slow (0.3-24s).** Not embedding contention (query embed 8-44ms under load).
+  The vec0 index held 256k vectors in 773k slots (755 chunks, 3.0x): vec0 only appends to its
+  newest chunk and frees a chunk only when every slot is empty, so churn left dead slots. Each
+  KNN read 1.19 GB, evicted from the page cache by memory pressure. `Store.compact_vec_index`
+  (`5fa246a1`) moves vectors out of <=half-full chunks, per-chunk transactions, called from
+  `index_pending`. Then (`7efc93bf`, `9bc375d0`): a pool of <=4 idle read-only connections
+  (16 MiB cache, default 64 MiB mmap — whole-file mmap per connection showed ~5 GB RSS), FTS
+  ranks inside FTS5 before joining chunks (the OR fallback had joined most of the corpus), and
+  daemon.search reuses the off-topic gate's KNN instead of scanning twice. Gold unchanged
+  (30 cases: recall@10 0.867 / MRR 0.569); serial recall on a compacted copy 0.6-0.9s median.
+  Four concurrent recalls are CPU-bound and not faster (open).
+- **Daemon memory ~3 GB** (`9f835d66`, `dd607740`). Not a leak: onnxruntime's CPU arena grows
+  to the largest batch and never shrinks, and fastembed defaulted to 256 passages per run.
+  `embed.PASSAGE_BATCH = 16` (4.1 GB -> 0.39 GB, same speed), and a gate admits one
+  window-sized bulk batch at a time (3 concurrent bulk threads ~900 -> ~400 MB). **embed_query
+  never takes the gate**; short-text batches skip it. Do not turn the arena off (malloc keeps
+  it anyway).
+- **waiting_on cursor** (`ae4293ec`). It compared RFC 2822 date TEXT, so it stuck; and with no
+  cursor it fetchall'd the whole corpus. Now pages Gmail rows by rowid (`waiting_on_rowid_cursor`);
+  an upgrade starts at the newest rowid (rereading history would clear every open wait).
+- **Large Drive files** (`b7b78a25`). Downloads spool to a temp file and extract page/row-wise
+  (487 MB CSV 2.8 GB -> 68 MB peak). `FILE_TEXT_CAP` = 5M chars (largest live file 3.83M; 99.9th
+  percentile 950K), recorded as `text_truncated`; listed size > 1 GiB is skipped as `too_large`.
+  459 real files extracted identically. Killed downloads are swept (`mcpbrain-drive-*`).
+- **Full context** (`fded1e7a`). Hits carry a `source` block (kind, title, date, from/file,
+  thread/file id, link, thread summary). `brain_read(scope=document|thread, max_chars, offset)`
+  returns a whole file or Gmail thread, paged. Ranking/collapse unchanged (Gmail still per
+  message). `doc_context` is never written, so files have no summary yet.
+- Also: gardener routines read config via `mcpbrain auto-change-mode` / `records-digest`
+  (`b481215a`; system python3 cannot import the uv-installed package, so the reference-gardener
+  skipped every week); brain_enrich_push rejects thread_ids not in the unit (`e524fa62`).
+
 ## Shipping caveats
 
 - **Current state (2026-11-10): the four version files (+ `uv.lock`) are at

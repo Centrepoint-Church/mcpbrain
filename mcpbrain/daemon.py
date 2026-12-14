@@ -3467,6 +3467,11 @@ class Daemon:
                     tempfile.gettempdir(), max_age_s=SNAPSHOT_ORPHAN_MAX_AGE_S)
                 if removed:
                     log.info("swept %d orphaned snapshot temp dir(s)", removed)
+                from mcpbrain.sync.drive import sweep_orphan_downloads as drive_sweep_orphan_downloads
+                removed = drive_sweep_orphan_downloads(
+                    tempfile.gettempdir(), max_age_s=SNAPSHOT_ORPHAN_MAX_AGE_S)
+                if removed:
+                    log.info("swept %d orphaned Drive download file(s)", removed)
             except Exception as exc:  # noqa: BLE001 — sweep must not crash the cycle
                 log.warning("snapshot orphan sweep failed: %s", exc, exc_info=True)
 
@@ -5450,6 +5455,11 @@ class Daemon:
                     tempfile.gettempdir(), max_age_s=SNAPSHOT_ORPHAN_MAX_AGE_S)
                 if removed:
                     log.info("startup: swept %d orphaned snapshot temp dir(s)", removed)
+                from mcpbrain.sync.drive import sweep_orphan_downloads as drive_sweep_orphan_downloads
+                removed = drive_sweep_orphan_downloads(
+                    tempfile.gettempdir(), max_age_s=SNAPSHOT_ORPHAN_MAX_AGE_S)
+                if removed:
+                    log.info("startup: swept %d orphaned Drive download file(s)", removed)
             except Exception as exc:  # noqa: BLE001 — sweep must not crash startup
                 log.warning("snapshot orphan sweep failed: %s", exc, exc_info=True)
             # A review decision cut off by a crash or kill leaves its row
