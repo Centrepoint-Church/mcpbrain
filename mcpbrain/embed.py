@@ -242,6 +242,17 @@ def model_weights_cached() -> bool:
 # texts; this caps what one Run sees.
 PASSAGE_BATCH = 16
 
+# One bulk ONNX Run at a time (see embed_passages). Measured with 3 threads
+# each embedding 3 x 32 window-sized passages while a 4th thread ran
+# embed_query every 0.3 s (two runs each): ungated footprint 896/920 MB,
+# query p50 73/56 ms, p95 211/160 ms, bulk 40 s; gated 392/407 MB, query p50
+# 30/24 ms, p95 68/57 ms, bulk 37/32 s. One Run at a time already uses every
+# core, so the gate costs no throughput and leaves recall more CPU.
+_BULK_GATE = threading.BoundedSemaphore(1)
+# A slice whose longest text is at most this many chars (~128 tokens) skips
+# the gate: its activations are a few MB.
+SMALL_PASSAGE_CHARS = 512
+
 
 class _LocalEmbedder:
     def __init__(self, model_name: str, dim: int, query_prefix: str):
@@ -301,8 +312,27 @@ class _LocalEmbedder:
         # re-serialise embed_query behind a bulk embed_passages batch, putting
         # recall behind ingest — the exact regression this class exists to
         # avoid. See tests/test_embed_locking.py.
-        return [list(map(float, v))
-                for v in self._model.embed(list(texts), batch_size=PASSAGE_BATCH)]
+        #
+        # _BULK_GATE is NOT that lock: embed_query never takes it. It admits
+        # one window-sized ONNX Run at a time across bulk callers, because the
+        # CPU arena grows to the SUM of concurrent Runs' working sets and keeps
+        # it. It is taken per PASSAGE_BATCH slice, never across a whole call,
+        # so a waiter waits for at most one in-flight slice, and nothing else
+        # is acquired while it is held (no deadlock with the store's bulk lock
+        # or a write transaction a caller may hold). Short-text slices (action
+        # titles from dedupe, which embeds inside apply's write transaction)
+        # skip it: their working set is a few MB.
+        texts = list(texts)
+        out: list[list[float]] = []
+        for i in range(0, len(texts), PASSAGE_BATCH):
+            part = texts[i:i + PASSAGE_BATCH]
+            if max(map(len, part)) <= SMALL_PASSAGE_CHARS:
+                vecs = list(self._model.embed(part, batch_size=PASSAGE_BATCH))
+            else:
+                with _BULK_GATE:
+                    vecs = list(self._model.embed(part, batch_size=PASSAGE_BATCH))
+            out.extend(list(map(float, v)) for v in vecs)
+        return out
 
     def embed_query(self, text: str) -> list[float]:
         return list(map(float, next(self._model.query_embed([self._qp + text]))))

@@ -58,4 +58,81 @@ def test_module_constant_is_what_embed_passages_passes():
     emb = embed._LocalEmbedder.__new__(embed._LocalEmbedder)
     emb._model = _Model()
     emb.embed_passages(["x"] * 100)
-    assert calls == [PASSAGE_BATCH]
+    assert calls and set(calls) == {PASSAGE_BATCH}
+
+
+def _gated_fake(sleep=0.05):
+    import threading
+    import time
+    state = {"active": 0, "max": 0, "lock": threading.Lock()}
+
+    class _Model:
+        def embed(self, texts, batch_size=256):
+            with state["lock"]:
+                state["active"] += 1
+                state["max"] = max(state["max"], state["active"])
+            time.sleep(sleep)
+            with state["lock"]:
+                state["active"] -= 1
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def query_embed(self, texts):
+            return iter([[0.0, 1.0, 0.0, 0.0]])
+
+    emb = embed._LocalEmbedder.__new__(embed._LocalEmbedder)
+    emb._model, emb.dim, emb._qp = _Model(), 4, ""
+    return emb, state
+
+
+def test_window_sized_bulk_runs_do_not_overlap_across_threads():
+    import threading
+    emb, state = _gated_fake()
+    long = "x" * (embed.SMALL_PASSAGE_CHARS + 1)
+    ts = [threading.Thread(target=lambda: emb.embed_passages([long] * (PASSAGE_BATCH * 2)))
+          for _ in range(3)]
+    [t.start() for t in ts]
+    [t.join(timeout=30) for t in ts]
+    assert state["max"] == 1
+
+
+def test_short_text_slices_skip_the_gate():
+    import threading
+    emb, state = _gated_fake()
+    ts = [threading.Thread(target=lambda: emb.embed_passages(["short title"] * 4))
+          for _ in range(3)]
+    [t.start() for t in ts]
+    [t.join(timeout=30) for t in ts]
+    assert state["max"] > 1
+
+
+def test_embed_query_never_waits_on_the_bulk_gate():
+    import threading
+    import time
+    emb, _ = _gated_fake()
+    with embed._BULK_GATE:                      # a bulk slice is in flight
+        done = threading.Event()
+        threading.Thread(target=lambda: (emb.embed_query("q"), done.set())).start()
+        assert done.wait(2.0), "embed_query blocked behind the bulk gate"
+        # and a window-sized bulk call does wait
+        started = time.monotonic()
+        t = threading.Thread(target=lambda: emb.embed_passages(
+            ["y" * (embed.SMALL_PASSAGE_CHARS + 1)]))
+        t.start()
+        t.join(timeout=0.3)
+        assert t.is_alive() and time.monotonic() - started >= 0.3
+    t.join(timeout=5)
+    assert not t.is_alive()
+
+
+def test_gate_is_released_when_the_model_raises():
+    class _Boom:
+        def embed(self, texts, batch_size=256):
+            raise RuntimeError("onnx failed")
+
+    emb = embed._LocalEmbedder.__new__(embed._LocalEmbedder)
+    emb._model = _Boom()
+    import pytest  # noqa: PLC0415
+    with pytest.raises(RuntimeError):
+        emb.embed_passages(["z" * (embed.SMALL_PASSAGE_CHARS + 1)])
+    assert embed._BULK_GATE.acquire(blocking=False)
+    embed._BULK_GATE.release()
