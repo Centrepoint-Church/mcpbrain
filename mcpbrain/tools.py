@@ -131,11 +131,16 @@ def _queued_output_schema() -> dict:
 )
 def make_brain_search(client):
     async def brain_search(query: str, limit: int = 10) -> list[dict]:
+        # Re-raises: [] is reserved for "nothing matched". The MCP dispatch turns
+        # a failure into a readable isError result (mcp_server._search_or_fail).
+        # to_thread: recall is a blocking urllib call that can take tens of
+        # seconds under load, and must not stall the server's event loop.
+        import asyncio
         try:
-            return client.recall(query, limit)
+            return await asyncio.to_thread(client.recall, query, limit)
         except Exception:
             _log.exception("brain_search failed for query %r", query)
-            return []
+            raise
     return brain_search
 
 

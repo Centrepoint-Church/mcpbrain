@@ -894,6 +894,33 @@ def build_server(store, draft_store, client, home: str):
             for name, s in registry().items()
         ])
 
+    async def search_or_fail(query: str, limit: int):
+        """brain_search, with a failed recall reported as _RoutedCallFailed.
+
+        brain_search always goes through the daemon's /api/recall, whatever
+        tool_exec_in_daemon says, so it cannot use run_tool. Before this, any
+        failure (above all a recall that outlived the client's timeout while
+        the daemon was indexing) came back as [] -- indistinguishable from "no
+        matches", and sessions acted on it as a real empty result.
+        """
+        from mcpbrain.control_client import DaemonTimeout, DaemonUnavailable
+        try:
+            return await search(query, limit)
+        except DaemonTimeout as exc:
+            return _RoutedCallFailed(
+                f"brain_search: the mcpbrain daemon accepted the search but did "
+                f"not answer in time ({exc}). It is running but busy; retry "
+                "shortly. This is not an empty result.")
+        except DaemonUnavailable as exc:
+            return _RoutedCallFailed(
+                f"brain_search: the mcpbrain daemon is not reachable ({exc}). "
+                "Check it is running (`mcpbrain doctor`). This is not an empty "
+                "result.")
+        except Exception as exc:  # noqa: BLE001 -- logged in brain_search
+            return _RoutedCallFailed(
+                f"brain_search failed ({type(exc).__name__}: {exc}). This is not "
+                "an empty result.")
+
     async def run_tool(name: str, arguments: dict, local, confirmation: dict | None = None):
         """Execute `name` in the daemon when routing is on, else run `local`.
 
@@ -1234,7 +1261,7 @@ def build_server(store, draft_store, client, home: str):
                 context_hash=arguments.get("context_hash", ""),
             ))
         elif name == "brain_search":
-            out = await search(arguments["query"], arguments.get("limit", 10))
+            out = await search_or_fail(arguments["query"], arguments.get("limit", 10))
         else:
             # Unreachable for a name ABSENT from the registry — validation
             # above already returned isError for those. What lands here is a

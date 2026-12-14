@@ -194,12 +194,20 @@ class ControlClient:
         return self._request("/api/status")
 
     def recall(self, query: str, limit: int = 10) -> list[dict]:
-        """Semantic search via the daemon (embeds server-side). [] if daemon down."""
-        try:
-            r = self._request("/api/recall", method="POST",
-                              body={"query": query, "limit": limit})
-        except DaemonUnavailable:
-            return []
+        """Semantic search via the daemon (embeds server-side).
+
+        Raises DaemonUnavailable / DaemonTimeout instead of returning []: an
+        empty list means "nothing matched", and a daemon that never answered is
+        not that. Returning [] for both made every brain_search during an
+        indexing pass report "no results" for text that was in the store.
+
+        Uses TOOL_CALL_TIMEOUT_S, not the tray's 5s: measured 2026-12-14 on the
+        live store, recall took 13-24s while the daemon was embedding new
+        chunks (0.7s idle), so 5s timed out every search under load.
+        """
+        r = self._request("/api/recall", method="POST",
+                          body={"query": query, "limit": limit},
+                          timeout=self.TOOL_CALL_TIMEOUT_S)
         return r.get("results", [])
 
     def call_tool(self, name: str, arguments: dict, confirmation: dict | None = None):

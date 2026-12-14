@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import pytest
 from unittest.mock import patch
 from mcpbrain.store import Store
 from mcpbrain.mcp_server import make_brain_search
@@ -42,12 +43,14 @@ def test_brain_search_clean_error_when_empty(tmp_path):
     assert out == []  # empty, not an exception
 
 
-def test_brain_search_logs_on_failure(tmp_path, caplog):
+def test_brain_search_logs_and_reraises_on_failure(tmp_path, caplog):
+    # Re-raised, not swallowed into []: [] means "nothing matched". The MCP
+    # dispatch turns the raise into an isError result (test_brain_search_failure).
     client = FakeControlClient(error=RuntimeError("boom"))
     tool = make_brain_search(client)
     with caplog.at_level(logging.ERROR, logger="mcpbrain.tools"):
-        out = asyncio.run(tool("anything", 5))
-    assert out == []
+        with pytest.raises(RuntimeError):
+            asyncio.run(tool("anything", 5))
     assert any("brain_search failed" in r.message for r in caplog.records)
 
 
