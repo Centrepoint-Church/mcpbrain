@@ -497,7 +497,7 @@ class ReflowContext:
         drive_id = (old[0]["metadata"] or {}).get(DRIVE_ID_META_KEY)
         chunks = drive.normalise_drive(
             fmeta, content.text, drive_id=drive_id, tables=content.tables,
-            blocks=content.blocks,
+            blocks=content.blocks, truncated=content.truncated,
             folder=drive.folder_path(self.drive, fmeta, self._folder_cache))
         if not chunks:
             raise RuntimeError(f"reflow {fid}: re-extraction produced no chunks")

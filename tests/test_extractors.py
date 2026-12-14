@@ -505,13 +505,13 @@ def test_a_mid_workbook_failure_returns_a_partial_result(monkeypatch):
 
     calls = {"n": 0}
 
-    def exploding(name, raw, char_budget):
+    def exploding(rows_factory, *, sheet, char_budget, **_kw):
         calls["n"] += 1
         if calls["n"] > 1:
             raise RuntimeError("simulated mid-workbook failure")
-        return [Table(sheet=name, header=["a"], rows=[["1"]], rows_total=1)]
+        return [Table(sheet=sheet, header=["a"], rows=[["1"]], rows_total=1)]
 
-    monkeypatch.setattr(extractors, "_tables_from_grid", exploding)
+    monkeypatch.setattr(extractors, "tables_from_rows", exploding)
 
     tables = extract_tables_from_xlsx(_make_multi_sheet_xlsx_bytes(),
                                       char_budget=1_000_000)

@@ -765,7 +765,7 @@ def test_fetch_content_marks_a_partial_table_extraction(monkeypatch):
 
     monkeypatch.setattr(
         drive, "extract_tables_from_xlsx",
-        lambda data, char_budget: PartialTables(
+        lambda data, char_budget, **_kw: PartialTables(
             [Table(sheet="S1", header=["a"], rows=[["1"]], rows_total=1)]))
 
     content = drive.fetch_content(_Svc(), {"id": "f1", "name": "b.xlsx",
@@ -795,7 +795,7 @@ def test_fetch_content_does_not_mark_a_complete_extraction(monkeypatch):
 
     monkeypatch.setattr(
         drive, "extract_tables_from_xlsx",
-        lambda data, char_budget: [Table(sheet="S1", header=["a"], rows=[["1"]],
+        lambda data, char_budget, **_kw: [Table(sheet="S1", header=["a"], rows=[["1"]],
                                          rows_total=1)])
 
     content = drive.fetch_content(_Svc(), {"id": "f1", "name": "b.xlsx",

@@ -18,18 +18,27 @@ Images, audio, video and anything else not in the routing tables below are
 skipped (fetch_content returns None) — but the skip is now RECORDED rather than
 silent (B7); see `_note_skip` / `flush_skip_report`.
 
+Downloads are spooled to a temp file in ranged chunks and extractors read the
+path, so memory follows the extracted text, not the file. Text is capped per
+file (FILE_TEXT_CAP, recorded as `text_truncated`); only a file over
+MAX_DOWNLOAD_BYTES is skipped (`too_large`), and a skip writes nothing, so it
+never deletes chunks already indexed.
+
 The cursor-advance-after-durable-write guarantee is maintained by collecting
 all pending (file_meta, Content, folder) triples across pages before writing
 anything to the store, then advancing the cursor only after all upserts
 complete.
 """
 
+import csv
 import hashlib
 import logging
+import os
+import tempfile
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 
 from googleapiclient.errors import HttpError
@@ -54,6 +63,7 @@ from mcpbrain.sync.extractors import (
     extract_tables_from_xls,
     extract_tables_from_xlsx,
     extract_text_from_eml,
+    is_capped,
     is_partial,
 )
 from mcpbrain.sync.tabular import Table
@@ -83,12 +93,175 @@ _EXPORT_BLOCKS = {
     "application/vnd.google-apps.presentation": (
         (_PPTX, extract_blocks_from_pptx), ("text/plain", None)),
 }
-# Downloaded binaries that go through a Block extractor (sync/blocks.py).
+# ---------------------------------------------------------------------------
+# Large files: spool to disk, cap the TEXT, refuse only the absurd
+# ---------------------------------------------------------------------------
+
+# Extracted text kept per file. Chosen from the live store (2026-12-14, 14,532
+# Drive files / 148,747 chunks): median 2.7K chars, p99 223K, p99.9 950K, the
+# largest file 3.83M chars (2,483 chunks). 5M sits ~30% above that largest
+# file, so no file indexed today loses a character, while one runaway export
+# stops at ~3,000 chunks instead of flooding search. Measured on stored chunk
+# text, which is never shorter than the extracted text it came from.
+FILE_TEXT_CAP = 5_000_000
+
+# The PDF reader stops turning pages once the raw text layer passes this; the
+# exact cut is made on the extracted blocks (`_cap_blocks`). Twice the cap so a
+# PDF whose text layer is whitespace-heavy but whose blocks fit is read whole.
+_PDF_READ_CHARS = 2 * FILE_TEXT_CAP
+
+# A listed `size` above this is not downloaded at all (`too_large` skip). Only
+# a safety limit: everything below it is read with flat memory.
+MAX_DOWNLOAD_BYTES = 1 << 30
+
+# Bytes per ranged GET. MediaIoBaseDownload's default (100 MB) would hold a
+# 100 MB response body in memory per chunk.
+_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+class _TooLarge(Exception):
+    """The file is past MAX_DOWNLOAD_BYTES (listed, or found while downloading)."""
+
+
+def _download(request, fh) -> None:
+    """Stream one get_media request into the open binary file `fh`.
+
+    A real googleapiclient HttpRequest goes through MediaIoBaseDownload in
+    `_DOWNLOAD_CHUNK_BYTES` ranged GETs, so the file is never in memory whole;
+    the transfer stops once it passes MAX_DOWNLOAD_BYTES (a missing or stale
+    listed size cannot slip a huge file through). Anything else answering only
+    `execute()` (the mock services the sync tests use) is written in one go."""
+    from googleapiclient.http import HttpRequest, MediaIoBaseDownload
+    if not isinstance(request, HttpRequest):
+        fh.write(_as_bytes(request.execute(num_retries=_NUM_RETRIES)))
+        return
+    downloader = MediaIoBaseDownload(fh, request, chunksize=_DOWNLOAD_CHUNK_BYTES)
+    done = False
+    while not done:
+        status, done = downloader.next_chunk(num_retries=_NUM_RETRIES)
+        total = getattr(status, "total_size", None) or 0
+        if total > MAX_DOWNLOAD_BYTES or fh.tell() > MAX_DOWNLOAD_BYTES:
+            raise _TooLarge(f"{max(total, fh.tell())} bytes")
+
+
+# openpyxl refuses a path whose extension it does not know, so the temp file
+# carries the format's own.
+_SPOOL_SUFFIX = {
+    "application/pdf": ".pdf",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-excel": ".xls",
+    _DOCX: ".docx",
+    _PPTX: ".pptx",
+}
+
+
+@contextmanager
+def _spooled(service, fid: str, mime: str = ""):
+    """Download a Drive file to a private temp file; yield its path; always
+    delete it. Extractors read the path lazily instead of the bytes."""
+    fd, path = tempfile.mkstemp(prefix="mcpbrain-drive-",
+                                suffix=_SPOOL_SUFFIX.get(mime, ".tmp"))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            _download(service.files().get_media(fileId=fid, supportsAllDrives=True), fh)
+        yield path
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _read_bytes(path) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _read_text(path, limit: int | None = None) -> str:
+    """The file as `bytes.decode("utf-8", errors="replace")` would give it
+    (newline="" leaves line endings alone), at most `limit` characters."""
+    with open(path, encoding="utf-8", errors="replace", newline="") as f:
+        return f.read(-1 if limit is None else limit)
+
+
+def _text_is_blank(path) -> bool:
+    with open(path, encoding="utf-8", errors="replace", newline="") as f:
+        while piece := f.read(1 << 20):
+            if piece.strip():
+                return False
+    return True
+
+
+def _csv_rows(path, delimiter: str):
+    """Rows of a downloaded CSV/TSV, parsed exactly as
+    csv.reader(io.StringIO(<decoded text>)) did: StringIO's newline="\n"
+    splits lines only at \n and translates nothing."""
+    with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+        yield from csv.reader(f, delimiter=delimiter)
+
+
+def _pdf_blocks(src) -> list:
+    return extract_blocks_from_pdf(src, max_read_chars=_PDF_READ_CHARS)
+
+
+def _rtf_blocks(src) -> list:
+    return extract_blocks_from_rtf(src if isinstance(src, bytes) else _read_bytes(src))
+
+
+def _block_len(b) -> int:
+    """A block's length in blocks_mod.to_text (0: to_text skips it)."""
+    if isinstance(b, blocks_mod.TableBlock):
+        lines = [r for r in b.rows if any((c or "").strip() for c in r)]
+        return sum(len(blocks_mod._table_line(r)) for r in lines) + max(len(lines) - 1, 0)
+    return len((b.label + b.text).strip())
+
+
+def _cap_blocks(blocks, cap: int):
+    """(blocks, capped): `blocks` cut so to_text stays within `cap` chars.
+
+    Whole blocks are kept while they fit; the block that crosses is cut (a
+    paragraph to the room left, a table to the rows that fit). A PartialBlocks
+    stays PartialBlocks -- partial must keep winning (it skips the orphan
+    sweep). Blocks the extractor already cut (CappedBlocks) count as capped."""
+    capped = is_capped(blocks)
+    kept, used = [], 0
+    for b in blocks:
+        n = _block_len(b)
+        if n == 0:
+            kept.append(b)
+            continue
+        sep = 2 if used else 0
+        if used + sep + n <= cap:
+            kept.append(b)
+            used += sep + n
+            continue
+        room = cap - used - sep
+        capped = True
+        if room > 0 and isinstance(b, blocks_mod.TableBlock):
+            rows, size = [], 0
+            for r in b.rows:
+                line = len(blocks_mod._table_line(r)) + (1 if rows else 0)
+                if size + line > room:
+                    break
+                rows.append(r)
+                size += line
+            if rows:
+                kept.append(blocks_mod.TableBlock(rows, caption=b.caption))
+        elif room > 0:
+            kept.append(type(b)(**{**b.__dict__, "text": b.text[:room]}))
+        break
+    if isinstance(blocks, blocks_mod.PartialBlocks):
+        return blocks_mod.PartialBlocks(kept), capped
+    return (blocks_mod.CappedBlocks(kept) if capped else kept), capped
+
+
+# Downloaded binaries that go through a Block extractor (sync/blocks.py). Each
+# is called with the downloaded file's PATH.
 _DOWNLOAD_BLOCKS = {
-    "application/pdf": extract_blocks_from_pdf,
+    "application/pdf": _pdf_blocks,
     _DOCX: extract_blocks_from_docx,
     _PPTX: extract_blocks_from_pptx,
-    "application/rtf": extract_blocks_from_rtf,
+    "application/rtf": _rtf_blocks,
 }
 
 _DOWNLOAD_TEXT = {"text/plain", "text/markdown", "text/csv",
@@ -150,11 +323,16 @@ class Content:
     `partial` (I9) means the extractor died PARTWAY through the document and this
     is what it had so far — so the caller must not read the short result as a
     shrunk document and delete the chunks the failed extraction never reached.
-    See extractors.PartialTables and upsert_file_chunks."""
+    See extractors.PartialTables and upsert_file_chunks.
+
+    `truncated` means the file's text passed FILE_TEXT_CAP and was cut there on
+    purpose: complete up to the cap, so NOT partial. normalise_drive stamps it
+    on the file's last chunk."""
     text: str = ""
     tables: list[Table] | None = None
     partial: bool = False
     blocks: list | None = None
+    truncated: bool = False
 
 
 def _export_too_large(exc) -> bool:
@@ -179,9 +357,8 @@ def _fetch_blocks(service, file_meta: dict) -> list | None:
     mime = file_meta.get("mimeType", "")
     fid = file_meta["id"]
     if mime in _DOWNLOAD_BLOCKS:
-        raw = service.files().get_media(fileId=fid, supportsAllDrives=True
-                                        ).execute(num_retries=_NUM_RETRIES)
-        return _DOWNLOAD_BLOCKS[mime](_as_bytes(raw))
+        with _spooled(service, fid, mime) as path:
+            return _DOWNLOAD_BLOCKS[mime](path)
     if mime in _EXPORT_BLOCKS:
         chain = _EXPORT_BLOCKS[mime]
         for i, (target, fn) in enumerate(chain):
@@ -216,6 +393,10 @@ def _fetch_text(service, file_meta: dict) -> str | None:
     (sync/tabular.py) rather than pre-rendered text, so they never reach this
     function. This docstring said otherwise for a while — see _DOWNLOAD_BINARY's
     note.
+
+    Downloads are spooled to a temp file. A text download is read to at most
+    FILE_TEXT_CAP + 1 characters, so fetch_content can tell a file AT the cap
+    from one past it; exports stay in memory (Drive caps them at 10 MB).
     """
     mime = file_meta.get("mimeType", "")
     if mime in _EXPORT:
@@ -227,15 +408,11 @@ def _fetch_text(service, file_meta: dict) -> str | None:
             fileId=file_meta["id"], mimeType=_EXPORT[mime]
         ).execute(num_retries=_NUM_RETRIES)
     elif mime in _DOWNLOAD_TEXT:
-        raw = service.files().get_media(
-            fileId=file_meta["id"], supportsAllDrives=True
-        ).execute(num_retries=_NUM_RETRIES)
+        with _spooled(service, file_meta["id"]) as path:
+            return _read_text(path, FILE_TEXT_CAP + 1)
     elif mime in _DOWNLOAD_BINARY:
-        raw = service.files().get_media(
-            fileId=file_meta["id"], supportsAllDrives=True
-        ).execute(num_retries=_NUM_RETRIES)
-        data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", "replace")
-        return _DOWNLOAD_BINARY[mime](data)
+        with _spooled(service, file_meta["id"]) as path:
+            return _DOWNLOAD_BINARY[mime](_read_bytes(path))
     else:
         return None
     return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
@@ -272,8 +449,9 @@ def _note_skip(store, report: dict | None, kind: str, fid: str, mime: str, name:
 
 def flush_skip_report(store, report: dict, *, source: str = "drive") -> None:
     """Turn one sync round's `fetch_content` skip tally into a small, bounded
-    number of change_log rows — one per `kind` (today: at most
-    'unsupported_mime' and 'extraction_empty'), with a per-mime breakdown in
+    number of change_log rows — one per `kind` ('unsupported_mime',
+    'extraction_empty', 'too_large' — over MAX_DOWNLOAD_BYTES, not fetched —
+    and 'text_truncated' — indexed up to FILE_TEXT_CAP), with a per-mime breakdown in
     the detail string, instead of one row per skipped file. `report` is
     typically empty (nothing skipped) — then this is a no-op.
 
@@ -327,22 +505,72 @@ def fetch_content(service, file_meta: dict, *, store=None,
             extract_tables_from_xlsx,
         "application/vnd.ms-excel": extract_tables_from_xls,   # legacy .xls
     }
+    downloaded = (mime in binary_tables or mime in _DOWNLOAD_BLOCKS
+                  or mime in _DOWNLOAD_TEXT or mime in _DOWNLOAD_BINARY)
+    if downloaded and _listed_size(file_meta) > MAX_DOWNLOAD_BYTES:
+        log.warning("drive: %s (%s) lists %d bytes, over the %d-byte limit; "
+                    "not downloaded", fid, mime, _listed_size(file_meta),
+                    MAX_DOWNLOAD_BYTES)
+        _note_skip(store, report, "too_large", fid, mime, name)
+        return None
+    try:
+        content = _fetch_content(service, file_meta, mime, fid, name, budget,
+                                 binary_tables, store, report)
+    except _TooLarge as exc:
+        log.warning("drive: %s (%s) passed the %d-byte limit while downloading "
+                    "(%s); skipped", fid, mime, MAX_DOWNLOAD_BYTES, exc)
+        _note_skip(store, report, "too_large", fid, mime, name)
+        return None
+    if content is not None and content.truncated:
+        log.warning("drive: %s (%s, %r) passed the %d-char text cap; indexed "
+                    "up to it", fid, mime, name, FILE_TEXT_CAP)
+        _note_skip(store, report, "text_truncated", fid, mime, name)
+    return content
+
+
+def _listed_size(file_meta: dict) -> int:
+    try:
+        return int(file_meta.get("size") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _fetch_content(service, file_meta, mime, fid, name, budget, binary_tables,
+                   store, report) -> Content | None:
     if mime in binary_tables:
-        raw = service.files().get_media(
-            fileId=fid, supportsAllDrives=True).execute(num_retries=_NUM_RETRIES)
-        data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", "replace")
-        tables = binary_tables[mime](data, char_budget=budget)
+        with _spooled(service, fid, mime) as path:
+            tables = binary_tables[mime](path, char_budget=budget,
+                                         file_char_cap=FILE_TEXT_CAP)
         if not tables:
             _note_skip(store, report, "extraction_empty", fid, mime, name)
-        return Content(tables=tables, partial=is_partial(tables))
+        return Content(tables=tables, partial=is_partial(tables),
+                       truncated=is_capped(tables))
 
     blocks = _fetch_blocks(service, file_meta)
     if blocks is not None:
+        blocks, capped = _cap_blocks(blocks, FILE_TEXT_CAP)
         text = blocks_mod.to_text(blocks)
         if not text.strip():
             _note_skip(store, report, "extraction_empty", fid, mime, name)
             return Content(partial=is_partial(text))
-        return Content(text=text, blocks=list(blocks), partial=is_partial(text))
+        return Content(text=text, blocks=list(blocks), partial=is_partial(text),
+                       truncated=capped)
+
+    if mime in _DOWNLOAD_TEXT and tabular.is_tabular(mime):
+        # CSV/TSV downloads parse straight off the spooled file (two streaming
+        # passes past the budget -- tabular.tables_from_rows), so a huge export
+        # is never one string in memory. Same tables as decoding it whole.
+        delimiter = tabular.delimiter_for_mime(mime)
+        sheet_budget = min(budget, FILE_TEXT_CAP)
+        with _spooled(service, fid) as path:
+            if _text_is_blank(path):
+                _note_skip(store, report, "extraction_empty", fid, mime, name)
+                return Content()
+            tables = tabular.tables_from_rows(
+                lambda: _csv_rows(path, delimiter), sheet=name or "Sheet1",
+                char_budget=sheet_budget, label="csv sheet")
+        capped = (sheet_budget < budget and any(t.truncated for t in tables))
+        return Content(tables=tables, truncated=capped)
 
     text = _fetch_text(service, file_meta)
     if text is None:
@@ -359,7 +587,11 @@ def fetch_content(service, file_meta: dict, *, store=None,
         return Content(tables=tabular.tables_from_csv(
             text, sheet=name or "Sheet1", char_budget=budget,
             delimiter=tabular.delimiter_for_mime(mime)))
-    return Content(text=text, partial=is_partial(text))
+    partial = is_partial(text)
+    truncated = len(text) > FILE_TEXT_CAP
+    if truncated:
+        text = text[:FILE_TEXT_CAP]
+    return Content(text=text, partial=partial, truncated=truncated)
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +600,8 @@ def fetch_content(service, file_meta: dict, *, store=None,
 
 def normalise_drive(file_meta: dict, text: str, drive_id: str | None = None, *,
                     tables: list[Table] | None = None, folder: str = "",
-                    blocks: list | None = None) -> list[Chunk]:
+                    blocks: list | None = None,
+                    truncated: bool = False) -> list[Chunk]:
     """Convert Drive file metadata + text content (or structured `tables`) into
     indexable Chunks.
 
@@ -386,6 +619,12 @@ def normalise_drive(file_meta: dict, text: str, drive_id: str | None = None, *,
     through blocks.render: chunks carry `heading_trail` metadata and their
     source `spans` (the reflow coverage proof reads them). Every chunk carries
     `split_version`; block-extracted MIMEs also carry `extraction_version`.
+
+    `truncated` (Content.truncated) stamps `text_truncated` and the cap on the
+    LAST chunk only: that is where the text stops, and the last chunk's text
+    changes whenever the file stops being cut, so the full-metadata rewrite
+    clears it (patch_chunk_metadata only merges, so a flag on unchanged
+    earlier chunks would outlive the truncation).
     """
     if not tables and not blocks and (not text or not text.strip()):
         return []
@@ -443,6 +682,8 @@ def normalise_drive(file_meta: dict, text: str, drive_id: str | None = None, *,
         out.append(Chunk(doc_id=f"gdrive-{fid}-{i}", text=chunk,
                          content_hash=content_hash(chunk), metadata=meta,
                          spans=list(spans)))
+    if truncated and out:
+        out[-1].metadata.update(text_truncated=True, text_cap_chars=FILE_TEXT_CAP)
     return out
 
 
@@ -742,6 +983,7 @@ def _cache_first_extract_one(
         return True, None
     chunks = normalise_drive(fmeta, content.text, drive_id=drive_id,
                              tables=content.tables, blocks=content.blocks,
+                             truncated=content.truncated,
                              folder=folder_path(service, fmeta, folder_cache))
     if not chunks:
         return False, None
@@ -1021,7 +1263,7 @@ def handle_drive_item(service, store, item, *, folder_cache=None,
         return
     fmeta = service.files().get(
         fileId=fid, supportsAllDrives=True,
-        fields="id,name,mimeType,modifiedTime,version,parents,appProperties").execute(
+        fields="id,name,mimeType,modifiedTime,version,parents,size,appProperties").execute(
             num_retries=_NUM_RETRIES)
     _fc = folder_cache if folder_cache is not None else {}
     if unchanged_reflow_owner(store, fmeta, folder=lambda: folder_path(service, fmeta, _fc)):
@@ -1035,7 +1277,8 @@ def handle_drive_item(service, store, item, *, folder_cache=None,
     folder = folder_path(service, fmeta, folder_cache if folder_cache is not None else {})
     with bulk_section():
         chunks = normalise_drive(fmeta, content.text, tables=content.tables,
-                                 blocks=content.blocks, folder=folder)
+                                 blocks=content.blocks, truncated=content.truncated,
+                                 folder=folder)
         upsert_file_chunks(store, chunks, file_id=fid, partial=content.partial)
 
 
@@ -1144,7 +1387,7 @@ def backfill_drive(service, store, modified_after: str,
     if modified_before:
         q += f" and modifiedTime < '{modified_before}'"
     fields = ("nextPageToken, files(id,name,mimeType,modifiedTime,owners,parents,"
-              "appProperties)")
+              "size,appProperties)")
     folder_cache: dict = {}
     skip_report: dict = {}
     page_token, processed = None, 0
@@ -1164,7 +1407,7 @@ def backfill_drive(service, store, modified_after: str,
             if content is None or (not content.text and not content.tables):
                 continue
             chunks = normalise_drive(f, content.text, tables=content.tables,
-                                     blocks=content.blocks,
+                                     blocks=content.blocks, truncated=content.truncated,
                                      folder=folder_path(service, f, folder_cache))
             if chunks:
                 with bulk_section():
@@ -1310,7 +1553,7 @@ def _reingest_one(service, store, fid, fields, folder_cache, report):
             return fid, "empty", None
         chunks = normalise_drive(
             fmeta, content.text, drive_id=fmeta.get("driveId"),
-            tables=content.tables, blocks=content.blocks,
+            tables=content.tables, blocks=content.blocks, truncated=content.truncated,
             folder=folder_path(service, fmeta, folder_cache))
         if not chunks:
             # Also deterministic: content was fetched but nothing in it survived
@@ -1378,7 +1621,7 @@ def reingest_files(service, store, file_ids, *, bulk_section=None,
     # and survive it indefinitely. My Drive / shared-with-me files have no
     # driveId; `.get` yields None and the key stays absent, as normalise_drive
     # already expects.
-    fields = "id,name,mimeType,modifiedTime,owners,parents,driveId,appProperties"
+    fields = "id,name,mimeType,modifiedTime,owners,parents,driveId,size,appProperties"
     folder_cache: dict = {}
     summary = {"files": 0, "missing": 0, "empty": 0, "failed": 0, "orphans": 0}
 

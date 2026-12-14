@@ -35,7 +35,7 @@ from mcpbrain.sync.extract_office import (  # noqa: F401  (re-export)
 )
 from mcpbrain.sync.extract_pdf import extract_blocks_from_pdf  # noqa: F401
 from mcpbrain.sync.rtf import extract_blocks_from_rtf  # noqa: F401
-from mcpbrain.sync.tabular import Table, normalise_rows
+from mcpbrain.sync.tabular import Table, tables_from_rows
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +75,21 @@ def is_partial(result) -> bool:
     return isinstance(result, (PartialTables, PartialText))
 
 
+class CappedTables(list):
+    """`list[Table]` from a workbook whose extraction STOPPED at the per-file
+    character cap (`file_char_cap`): complete up to the cap, deliberately
+    nothing after it. Not partial -- the cut is deterministic, so the orphan
+    sweep and the ingest cache treat it as the document's content. Drive reads
+    `is_capped` to record the truncation instead of hiding it."""
+
+
+def is_capped(result) -> bool:
+    """True when `result` stopped at a per-file text cap (CappedTables /
+    blocks.CappedBlocks)."""
+    from mcpbrain.sync.blocks import CappedBlocks
+    return isinstance(result, (CappedTables, CappedBlocks))
+
+
 # ---------------------------------------------------------------------------
 # PDF
 # ---------------------------------------------------------------------------
@@ -87,14 +102,20 @@ def _is_scanned_pages(pages: list[str], chars_per_page_threshold: int = 50) -> b
     SECOND pymupdf document and re-extracted all of it — doubling the cost of the
     corpus's most expensive extractor on every PDF, forever.
     """
-    if not pages:
+    return _is_scanned_lengths([len(p or "") for p in pages], chars_per_page_threshold)
+
+
+def _is_scanned_lengths(lengths: list[int], chars_per_page_threshold: int = 50) -> bool:
+    """`_is_scanned_pages` from per-page text LENGTHS, so a large PDF's
+    decision does not need every page's text held at once."""
+    if not lengths:
         return False
-    total = sum(len(p or "") for p in pages)
-    return (total / len(pages)) < chars_per_page_threshold
+    return (sum(lengths) / len(lengths)) < chars_per_page_threshold
 
 
 def is_scanned_pdf(content_bytes: bytes, *, chars_per_page_threshold: int = 50,
-                   pages: list[str] | None = None) -> bool:
+                   pages: list[str] | None = None,
+                   page_lengths: list[int] | None = None) -> bool:
     """True when a PDF looks scanned/image-only (avg text-layer chars/page is low).
 
     Mirrors ops-brain's pdf_scanned_check. Used to decide whether OCR is worth
@@ -103,8 +124,11 @@ def is_scanned_pdf(content_bytes: bytes, *, chars_per_page_threshold: int = 50,
     `pages`, when given, is the document's already-extracted per-page text: the
     decision is made from it directly and `content_bytes` is never opened (I7).
     The DECISION is identical either way — both paths reduce to
-    _is_scanned_pages over the same page text.
+    _is_scanned_pages over the same page text. `page_lengths` (each page's
+    text length) is the same decision without the text.
     """
+    if page_lengths is not None:
+        return _is_scanned_lengths(page_lengths, chars_per_page_threshold)
     if pages is not None:
         return _is_scanned_pages(pages, chars_per_page_threshold)
     try:
@@ -227,67 +251,85 @@ def extract_text_from_docx(content_bytes: bytes) -> str:
 # XLSX / XLS (structured tables — see mcpbrain.sync.tabular)
 # ---------------------------------------------------------------------------
 
-def _tables_from_grid(name: str, raw: list[list[str]],
-                      char_budget: int) -> list[Table]:
-    """Normalise one sheet's raw grid into at most one `Table`.
-
-    Shared by the .xlsx and .xls readers so the two formats cannot drift on
-    empty-row handling, column trimming or the budget rule.
-
-    `char_budget` bounds the sheet over NON-EMPTY rows and replaces the flat
-    200-rows-per-sheet cap (B1): 338 live files hit that cap, including several
-    budgets and a general ledger, losing everything past row 200 per sheet while
-    the same files bloated the store with empty cells.
-    """
-    rows = normalise_rows(raw)
-    if not rows:
-        return []
-    header, data = rows[0], rows[1:]
-    kept, used = [], 0
-    for row in data:
-        size = sum(len(c) + 1 for c in row)
-        if used + size > char_budget and kept:
-            break
-        kept.append(row)
-        used += size
-    truncated = len(kept) < len(data)
-    if truncated:
-        log.warning("sheet %r truncated at %d of %d rows (char budget %d)",
-                    name, len(kept), len(data), char_budget)
-    return [Table(sheet=name, header=header, rows=kept,
-                  rows_total=len(data), truncated=truncated)]
+def _table_chars(t: Table) -> int:
+    return sum(len(c) + 1 for row in [t.header, *t.rows] for c in row)
 
 
-def extract_tables_from_xlsx(content_bytes: bytes, *, char_budget: int) -> list[Table]:
+def _source(src):
+    """(path, bytes): exactly one is set. Extractors take either a filesystem
+    path (a Drive download spooled to disk, read lazily) or the bytes."""
+    if isinstance(src, (bytes, bytearray, memoryview)):
+        return None, bytes(src)
+    return os.fspath(src), None
+
+
+def _workbook_tables(sheets, char_budget: int, file_char_cap: int | None,
+                     kind: str) -> list[Table]:
+    """Shared .xlsx/.xls loop. `sheets` yields (name, rows_factory).
+
+    `file_char_cap` bounds the whole workbook: each sheet's budget is the
+    smaller of `char_budget` and what the file has left, and sheets after the
+    cap is spent are not read. Only a workbook whose non-empty cells exceed the
+    cap is affected, and it comes back as CappedTables. None (Gmail
+    attachments, which are size-capped on download) keeps the per-sheet budget
+    alone."""
+    tables: list[Table] = []
+    used, capped = 0, False
+    try:
+        for name, rows_factory in sheets:
+            budget = char_budget
+            if file_char_cap is not None:
+                left = file_char_cap - used
+                if left <= 0:
+                    capped = True
+                    log.warning("%s: file text cap %d reached; sheets from %r on "
+                                "not read", kind, file_char_cap, name)
+                    break
+                budget = min(char_budget, left)
+            got = tables_from_rows(rows_factory, sheet=name, char_budget=budget)
+            if got and got[0].truncated and budget < char_budget:
+                capped = True
+            tables.extend(got)
+            used += sum(_table_chars(t) for t in got)
+    except Exception as exc:
+        log.warning("%s: extraction failed after %d sheets: %s", kind, len(tables), exc)
+        return PartialTables(tables)   # I9 — see PartialTables
+    return CappedTables(tables) if capped else tables
+
+
+def extract_tables_from_xlsx(content_bytes, *, char_budget: int,
+                             file_char_cap: int | None = None) -> list[Table]:
     """Read every sheet as a `Table`.
 
     Replaces extract_text_from_xlsx. Deliberately does NOT render: chunk
     boundaries are decided by tabular.render_chunks, so each chunk can repeat
     the header rather than orphaning it in chunk 0 (B2).
 
-    A mid-iteration failure returns the sheets read so far as `PartialTables`
-    (I9) so the caller does not mistake the short result for a shrunk document.
+    `content_bytes` may be the bytes or a path. From a path openpyxl's
+    read_only mode streams rows off disk, and tabular.tables_from_rows keeps
+    only the budget's worth of rows, so memory stays flat however large the
+    workbook. A mid-iteration failure returns the sheets read so far as
+    `PartialTables` (I9) so the caller does not mistake the short result for
+    a shrunk document.
     """
+    path, data = _source(content_bytes)
     try:
         import openpyxl
-        wb = openpyxl.load_workbook(io.BytesIO(content_bytes), read_only=True,
-                                    data_only=True)
+        wb = openpyxl.load_workbook(path if path is not None else io.BytesIO(data),
+                                    read_only=True, data_only=True)
     except Exception as exc:
         log.warning("xlsx: workbook open failed: %s", exc)
         return []
-    tables: list[Table] = []
-    partial = False
+
+    def _rows(ws):
+        return lambda: ([str(c) if c is not None else "" for c in row]
+                        for row in ws.iter_rows(values_only=True))
+
     try:
-        for name in wb.sheetnames:
-            raw = [[str(c) if c is not None else "" for c in row]
-                   for row in wb[name].iter_rows(values_only=True)]
-            tables.extend(_tables_from_grid(name, raw, char_budget))
-    except Exception as exc:
-        log.warning("xlsx: extraction failed after %d sheets: %s", len(tables), exc)
-        partial = True
+        return _workbook_tables(((n, _rows(wb[n])) for n in wb.sheetnames),
+                                char_budget, file_char_cap, "xlsx")
     finally:
         wb.close()
-    return PartialTables(tables) if partial else tables
 
 
 def _xls_cell_to_str(cell, datemode: int) -> str:
@@ -322,31 +364,42 @@ def _xls_cell_to_str(cell, datemode: int) -> str:
     return str(cell.value)
 
 
-def extract_tables_from_xls(content_bytes: bytes, *, char_budget: int) -> list[Table]:
+def extract_tables_from_xls(content_bytes, *, char_budget: int,
+                            file_char_cap: int | None = None) -> list[Table]:
     """Legacy .xls via xlrd, yielding the same `Table` shape as .xlsx.
 
     A2: .xls was dropped entirely. Declining a spreadsheet format is not
     defensible after B1 — budgets, ledgers and risk assessments are the
     highest-value tabular content in the corpus — and xlrd 2.0 exists precisely
     for this format (it dropped .xlsx, which openpyxl handles).
+
+    `content_bytes` may be the bytes or a path; from a path xlrd maps the file
+    and loads one sheet at a time (`on_demand`), releasing each after use.
+    BIFF8 caps a sheet at 65,536 rows, so a loaded sheet is itself bounded.
     """
+    path, data = _source(content_bytes)
     try:
         import xlrd
-        book = xlrd.open_workbook(file_contents=content_bytes)
+        book = (xlrd.open_workbook(path, on_demand=True) if path is not None
+                else xlrd.open_workbook(file_contents=data))
     except Exception as exc:
         log.warning("xls: workbook open failed: %s", exc)
         return []
-    tables: list[Table] = []
+
+    def _sheets():
+        for i in range(book.nsheets):
+            sheet = book.sheet_by_index(i)
+            yield sheet.name, (lambda s=sheet: (
+                [_xls_cell_to_str(s.cell(r, c), book.datemode) for c in range(s.ncols)]
+                for r in range(s.nrows)))
+            if path is not None:
+                book.unload_sheet(i)
+
     try:
-        for sheet in book.sheets():
-            raw = [[_xls_cell_to_str(sheet.cell(r, c), book.datemode)
-                    for c in range(sheet.ncols)]
-                   for r in range(sheet.nrows)]
-            tables.extend(_tables_from_grid(sheet.name, raw, char_budget))
-    except Exception as exc:
-        log.warning("xls: extraction failed after %d sheets: %s", len(tables), exc)
-        return PartialTables(tables)   # I9 — see PartialTables
-    return tables
+        return _workbook_tables(_sheets(), char_budget, file_char_cap, "xls")
+    finally:
+        if path is not None:
+            book.release_resources()
 
 
 def extract_text_from_eml(content_bytes: bytes) -> str:

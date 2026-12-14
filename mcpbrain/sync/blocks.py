@@ -62,6 +62,11 @@ class PartialBlocks(list):
     """list[Block] from an extraction that died partway (see extractors.PartialTables)."""
 
 
+class CappedBlocks(list):
+    """list[Block] cut at a per-file text cap (see extractors.CappedTables):
+    complete up to the cap by design, so not partial."""
+
+
 @dataclass
 class Rendered:
     text: str

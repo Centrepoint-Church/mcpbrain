@@ -36,16 +36,25 @@ def _docx_table_rows(table) -> list[list[str]]:
     return rows
 
 
-def extract_blocks_from_docx(content_bytes: bytes) -> list:
+def _open_arg(src):
+    """A path as-is (python-docx/-pptx open it themselves, so the download is
+    not also held as one bytes object), bytes wrapped in BytesIO."""
+    from mcpbrain.sync.extractors import _source
+    path, data = _source(src)
+    return path if path is not None else io.BytesIO(data)
+
+
+def extract_blocks_from_docx(content_bytes) -> list:
     """DOCX -> Blocks walking the body IN ORDER (w:p and w:tbl), so tables sit
     where they appear. Heading/Title styles become Headings; text boxes follow
-    their anchor paragraph; section headers first and footers last, each once."""
+    their anchor paragraph; section headers first and footers last, each once.
+    `content_bytes` may be the bytes or a filesystem path."""
     try:
         from docx import Document
         from docx.oxml.ns import qn
         from docx.table import Table as DocxTable
         from docx.text.paragraph import Paragraph as DocxParagraph
-        doc = Document(io.BytesIO(content_bytes))
+        doc = Document(_open_arg(content_bytes))
     except Exception as exc:
         log.warning("docx: open failed: %s", exc)
         return []
@@ -102,14 +111,14 @@ def _pptx_walk(shapes, skip_id, out: list) -> None:
                 out.append(TableBlock(rows))
 
 
-def extract_blocks_from_pptx(content_bytes: bytes) -> list:
+def extract_blocks_from_pptx(content_bytes) -> list:
     """PPTX -> Blocks: a Heading per slide (rendered 'Slide N: <title>', the
     'Slide N: ' part a label), shapes walked recursively through groups, tables
     as TableBlocks, and speaker notes as a trailing Paragraph labelled
     'Notes: '. Labels are rendered but are never source spans."""
     try:
         from pptx import Presentation
-        prs = Presentation(io.BytesIO(content_bytes))
+        prs = Presentation(_open_arg(content_bytes))
     except Exception as exc:
         log.warning("pptx: presentation open failed: %s", exc)
         return []

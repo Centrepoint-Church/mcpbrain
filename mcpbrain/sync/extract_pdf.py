@@ -6,8 +6,15 @@ Any change to the Blocks this returns changes chunk text for every PDF owner,
 so it must come with a bump of EXTRACTION_VERSIONS["application/pdf"]."""
 
 import logging
+from collections import Counter
 
-from mcpbrain.sync.blocks import Heading, PartialBlocks, Paragraph, TableBlock
+from mcpbrain.sync.blocks import (
+    CappedBlocks,
+    Heading,
+    Paragraph,
+    PartialBlocks,
+    TableBlock,
+)
 
 log = logging.getLogger(__name__)
 
@@ -72,54 +79,112 @@ def _page_blocks(page):
     return out, sizes
 
 
-def extract_blocks_from_pdf(content_bytes: bytes) -> list:
+def _weighted_median(counts: Counter):
+    """`sorted(values)[len(values) // 2]` for the multiset `counts`, without
+    materialising one list entry per character of the document."""
+    n = sum(counts.values())
+    if not n:
+        return 0.0
+    target, seen = n // 2, 0
+    for size in sorted(counts):
+        seen += counts[size]
+        if seen > target:
+            return size
+    return 0.0  # unreachable
+
+
+def _release_page_resources(pymupdf) -> None:
+    """Empty MuPDF's resource store after each page. It otherwise keeps every
+    page's decoded images and fonts up to its 256 MB default, so a large PDF
+    held ~280 MB whatever its text (measured: a 369 MB image-heavy PDF peaked
+    at 332 MB RSS without this, 77 MB with it; a 45-page real PDF took the
+    same time either way). Only a cache: output is unchanged."""
+    try:
+        pymupdf.TOOLS.store_shrink(100)
+    except Exception as exc:  # noqa: BLE001 — a cache trim must never fail extraction
+        log.debug("pdf: store_shrink failed: %s", exc)
+
+
+def extract_blocks_from_pdf(content_bytes, *, max_read_chars: int | None = None) -> list:
     """PDF -> Blocks in reading order (`sort=True`), headings by font size,
     ruled tables via find_tables(). Scanned pages keep the tesseract fallback
     and become Paragraphs (OCR text split on blank lines). [] on open
     failure; blocks.PartialBlocks if extraction died partway.
+
+    `content_bytes` may be the bytes or a filesystem path; MuPDF reads a path
+    lazily, page by page, so a large Drive PDF is never held whole. Only page
+    LENGTHS are kept for the scanned decision and font sizes are counted, not
+    listed, so memory follows the extracted text, not the file.
+
+    `max_read_chars` (None: unbounded) stops reading pages once the text layer
+    read so far exceeds it; the result is then blocks.CappedBlocks. The caller
+    trims to its exact cap: this only bounds the work, and is set well above
+    that cap so a document under the cap is always read whole.
     """
     # Imported inside the function: extractors.py will later re-export this
     # module, so a top-level import here would cycle.
     from mcpbrain.sync.extractors import (
         _OCR_MIN_PAGE_CHARS,
         _ocr_page,
+        _source,
         _tesseract_available,
         is_scanned_pdf,
     )
 
     try:
         import pymupdf
-        doc = pymupdf.open(stream=content_bytes, filetype="pdf")
+        path, data = _source(content_bytes)
+        doc = (pymupdf.open(path, filetype="pdf") if path is not None
+               else pymupdf.open(stream=data, filetype="pdf"))
     except Exception as exc:
         log.warning("pdf: open failed: %s", exc)
         return []
 
     out: list = []
+    capped = False
     try:
-        pages_text = [page.get_text() for page in doc]
-        scanned = is_scanned_pdf(content_bytes, pages=pages_text)
+        # (length, stripped length) per page: the scanned decision and the
+        # per-page OCR test need nothing else from the text layer.
+        lengths: list = []
+        read = 0
+        for page in doc:
+            t = page.get_text()
+            _release_page_resources(pymupdf)
+            lengths.append((len(t), len(t.strip())))
+            read += len(t)
+            if max_read_chars is not None and read > max_read_chars:
+                capped = True
+                break
+        scanned = is_scanned_pdf(content_bytes, page_lengths=[n for n, _ in lengths])
         if scanned and not _tesseract_available():
             log.warning(
                 "pdf: looks scanned (%d pages, %d text chars) and tesseract is "
                 "unavailable — returning the text layer only",
-                len(pages_text), sum(len(p or "") for p in pages_text),
+                len(lengths), sum(n for n, _ in lengths),
             )
+        if capped:
+            log.warning("pdf: text layer passed %d chars by page %d of %d; "
+                        "the rest is not read", max_read_chars, len(lengths),
+                        doc.page_count)
         per_page: list = []
-        all_sizes: list = []
-        for i, page in enumerate(doc):
+        all_sizes: Counter = Counter()
+        for i in range(len(lengths)):
+            page = doc[i]
             if (scanned
-                    and len((pages_text[i] or "").strip()) < _OCR_MIN_PAGE_CHARS
+                    and lengths[i][1] < _OCR_MIN_PAGE_CHARS
                     and _tesseract_available()):
                 ocr = _ocr_page(page)
+                _release_page_resources(pymupdf)
                 if not ocr:
                     log.warning("pdf: OCR produced nothing for page %d", i + 1)
                 per_page.append([(0.0, b) for b in _split_ocr_paragraphs(ocr or "")])
                 continue
             items, sizes = _page_blocks(page)
+            _release_page_resources(pymupdf)
             per_page.append(items)
-            all_sizes.extend(sizes)
+            all_sizes.update(sizes)
 
-        body = sorted(all_sizes)[len(all_sizes) // 2] if all_sizes else 0.0
+        body = _weighted_median(all_sizes)
         heading_sizes = sorted(
             {
                 round(b[2], 1)
@@ -142,7 +207,7 @@ def extract_blocks_from_pdf(content_bytes: bytes) -> list:
                         out.append(Paragraph(text))
                 else:
                     out.append(b)
-        return out
+        return CappedBlocks(out) if capped else out
     except Exception as exc:
         log.warning("pdf: extraction failed after %d blocks: %s", len(out), exc)
         return PartialBlocks(out) if out else []

@@ -165,22 +165,122 @@ def tables_from_csv(text: str, *, sheet: str = "Sheet1",
     (see delimiter_for_mime) rather than sniffed: the MIME is authoritative and a
     sniffer can be wrong on a one-column file.
     """
-    rows = normalise_rows(list(csv.reader(io.StringIO(text), delimiter=delimiter)))
+    return tables_from_rows(
+        lambda: csv.reader(io.StringIO(text), delimiter=delimiter),
+        sheet=sheet, char_budget=char_budget, label="csv sheet")
+
+
+def _row_size(row: list[str]) -> int:
+    return sum(len(c) + 1 for c in row)
+
+
+def _nonempty(row) -> bool:
+    return any((c or "").strip() for c in row)
+
+
+def _budget_table(sheet: str, rows: list[list[str]], char_budget: int,
+                  label: str) -> list[Table]:
+    """normalise_rows output -> at most one Table, cut at `char_budget` over the
+    data rows (header excluded). The one budget rule for every tabular source."""
     if not rows:
         return []
     header, data = rows[0], rows[1:]
     kept, used = [], 0
     for row in data:
-        size = sum(len(c) + 1 for c in row)
+        size = _row_size(row)
         if used + size > char_budget and kept:
             break
         kept.append(row)
         used += size
     if len(kept) < len(data):
-        log.warning("csv sheet %r truncated at %d of %d rows (char budget %d)",
-                    sheet, len(kept), len(data), char_budget)
+        log.warning("%s %r truncated at %d of %d rows (char budget %d)",
+                    label, sheet, len(kept), len(data), char_budget)
     return [Table(sheet=sheet, header=header, rows=kept,
                   rows_total=len(data), truncated=len(kept) < len(data))]
+
+
+def tables_from_rows(rows_factory, *, sheet: str, char_budget: int,
+                     label: str = "sheet", spill_chars: int | None = None) -> list[Table]:
+    """One sheet's raw rows -> at most one `Table`, in memory bounded by the
+    budget rather than by the sheet.
+
+    `rows_factory()` returns a FRESH iterator of raw rows (lists of str) each
+    call. The result is exactly `_budget_table(normalise_rows(all rows))`, but
+    the whole sheet is held only while it is small: once the non-empty rows
+    read so far exceed `spill_chars` (default 2 x `char_budget`) the read
+    switches to two streaming passes -- pass 1 counts per-column support (all
+    normalise_rows needs to fix the width), pass 2 re-reads, trims, keeps rows
+    up to the budget and only COUNTS the rest for `rows_total`. A 50,000-row
+    export therefore costs about the budget in memory, not the sheet; a normal
+    sheet never leaves the first branch, so its output is the old output.
+    """
+    spill = spill_chars if spill_chars is not None else 2 * char_budget
+    held: list[list[str]] = []
+    held_chars = 0
+    rows = iter(rows_factory())
+    for row in rows:
+        if not _nonempty(row):
+            continue                 # normalise_rows drops these first anyway
+        held.append(row)
+        held_chars += _row_size(row)
+        if held_chars > spill:
+            break
+    else:
+        return _budget_table(sheet, normalise_rows(held), char_budget, label)
+
+    # Pass 1: normalise_rows' width decision from counts only.
+    support: list[int] = []
+    any_width = 0                    # the no-column-clears-the-floor fallback
+
+    def _count(r):
+        nonlocal any_width
+        if len(r) > len(support):
+            support.extend([0] * (len(r) - len(support)))
+        for i, c in enumerate(r):
+            if (c or "").strip():
+                support[i] += 1
+                any_width = max(any_width, i + 1)
+
+    for r in held:
+        _count(r)
+    held = []                        # release the spill buffer
+    for r in rows:
+        if _nonempty(r):
+            _count(r)
+    width = 0
+    for i in range(len(support) - 1, -1, -1):
+        if support[i] >= _MIN_COLUMN_SUPPORT:
+            width = i + 1
+            break
+    if width == 0:
+        width = any_width
+
+    # Pass 2: trim, keep up to the budget, count the rest.
+    header = None
+    kept, used, total, full = [], 0, 0, False
+    for r in rows_factory():
+        r = r[:width]
+        if not _nonempty(r):
+            continue
+        if header is None:
+            header = r
+            continue
+        total += 1
+        if full:
+            continue
+        size = _row_size(r)
+        if used + size > char_budget and kept:
+            full = True
+            continue
+        kept.append(r)
+        used += size
+    if header is None:
+        return []
+    if len(kept) < total:
+        log.warning("%s %r truncated at %d of %d rows (char budget %d)",
+                    label, sheet, len(kept), total, char_budget)
+    return [Table(sheet=sheet, header=header, rows=kept,
+                  rows_total=total, truncated=len(kept) < total)]
 
 
 def _cell(value: str, max_cell_chars: int = _MAX_CELL_CHARS) -> str:
