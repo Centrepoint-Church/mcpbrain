@@ -392,7 +392,8 @@ def hybrid_search(store, embedder, query: str, limit: int = 10, *,
                   recency_weight: float = 0.0, importance_weight: float = 0.0,
                   decay_weight: float = 0.0, recency_alpha: float = 0.01,
                   exclude_cold: bool = False,
-                  collapse_documents: bool = False) -> list[dict]:
+                  collapse_documents: bool = False,
+                  vec_hits: list | None = None) -> list[dict]:
     """Hybrid RRF search with optional three-axis reranking.
 
     New keyword-only params (all default to off so existing callers are unaffected):
@@ -415,11 +416,18 @@ def hybrid_search(store, embedder, query: str, limit: int = 10, *,
     query_vec lets a caller that already embedded the query (e.g. the recall
     distance gate in daemon.search) reuse it, avoiding a second embed_query —
     the slow part of a search. Identical results either way.
+
+    vec_hits lets a caller that already ran store.vec_knn(query_vec, k) with
+    k >= max(FUSION_DEPTH, limit*2) (daemon.search's off-topic gate) pass
+    that result in, so a recall scans the vector index once, not twice.
+    Identical results either way.
     """
     limit = max(1, limit)     # a zero/negative limit must not return the whole pool
     qv = query_vec if query_vec is not None else embedder.embed_query(query)
     depth = max(FUSION_DEPTH, limit * 2)
-    sem = [d for d, _ in store.vec_knn(qv, depth)]
+    if vec_hits is None:
+        vec_hits = store.vec_knn(qv, depth)
+    sem = [d for d, _ in vec_hits[:depth]]
     kw = [d for d, _ in store.fts_search(query, depth)]
     fused = _rrf([sem, kw], k=rrf_k, vec_weight=vec_weight, kw_weight=kw_weight)
     ordered = sorted(fused, key=lambda d: -fused[d])

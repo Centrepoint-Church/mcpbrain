@@ -619,7 +619,8 @@ _BULK_MMAP_BYTES = 268435456       # 256 MiB
 
 def _open_db(path, read_only: bool = False, *,
             busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
-            bulk: bool = False) -> sqlite3.Connection:
+            bulk: bool = False, mmap_bytes: int | None = None,
+            check_same_thread: bool = True) -> sqlite3.Connection:
     """Open a connection to the derived store with sqlite-vec loaded.
 
     read_only=True uses a mode=ro URI (the MCP server's read path); read_only=False
@@ -638,11 +639,16 @@ def _open_db(path, read_only: bool = False, *,
     bulk: opts into the larger cache_size/mmap_size (see the module-level
     comment above _DEFAULT_CACHE_KIB) for a single long-lived, throughput-
     sensitive connection. Leave False for the common per-call case.
+
+    mmap_bytes: overrides the mmap_size `bulk` picks (the pooled recall
+    readers, Store._read). check_same_thread=False lets a pooled connection
+    move between threads; the pool guarantees one user at a time.
     """
     if read_only:
-        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True,
+                             check_same_thread=check_same_thread)
     else:
-        db = sqlite3.connect(path)
+        db = sqlite3.connect(path, check_same_thread=check_same_thread)
     db.row_factory = sqlite3.Row
     # Explicit busy_timeout so concurrent writers (daemon + MCP draft handle) serialise
     # via WAL with a bounded wait instead of failing immediately on a locked DB. WAL is
@@ -659,7 +665,8 @@ def _open_db(path, read_only: bool = False, *,
     # per-call connection gets this smaller default so ~21 concurrent daemon
     # threads cannot multiply into a gigabyte of RSS between them.
     cache_kib = _BULK_CACHE_KIB if bulk else _DEFAULT_CACHE_KIB
-    mmap_bytes = _BULK_MMAP_BYTES if bulk else _DEFAULT_MMAP_BYTES
+    if mmap_bytes is None:
+        mmap_bytes = _BULK_MMAP_BYTES if bulk else _DEFAULT_MMAP_BYTES
     db.execute(f"PRAGMA cache_size=-{int(cache_kib)}")
     db.execute(f"PRAGMA mmap_size={int(mmap_bytes)}")
     db.execute("PRAGMA temp_store=2")         # MEMORY: FTS5/ORDER BY temp b-trees
@@ -940,12 +947,149 @@ class Store:
                     raise StoreRestoringError(
                         f"{self._gate_active} store connection(s) still open")
                 cv.wait(left)
+        # Every pooled reader is idle now (in use would count in _gate_active).
+        # Close them BEFORE the swap: one left open on the old file would keep
+        # reading it forever, and its eventual close must not touch the
+        # -wal/-shm the restored file shares by name.
+        self._drop_readers()
         try:
             yield
         finally:
+            self._drop_readers()
             with cv:
                 self._gate_closed = False
                 cv.notify_all()
+
+    # ---- pooled read-only connections for the recall hot path ----------
+    #
+    # /api/recall runs vec_knn, fts_search, get_chunks and
+    # doc_root_content_hashes, each of which used to open (and close) its own
+    # connection: load sqlite-vec, parse the schema, and start from an empty
+    # page cache, so every recall re-read the vector pages through 8 KB
+    # pread()s. These methods instead borrow an idle connection from a small
+    # per-Store pool and give it back.
+    #
+    # - mode=ro: a pooled reader can never write, and closing it never
+    #   checkpoints or deletes the shared -wal/-shm (a read-write connection's
+    #   close can, which is what makes a stale handle dangerous after a swap).
+    # - Autocommit (isolation_level=None) and every caller fully consumes its
+    #   cursors, so an idle reader holds no read transaction: it never pins
+    #   the WAL or blocks a checkpoint between calls.
+    # - check_same_thread=False: the control API is a ThreadingHTTPServer
+    #   (a new thread per request), so a per-thread cache would never be
+    #   reused. The pool hands each connection to one thread at a time.
+    # - Restore: restoring_gate counts a borrowed reader as in flight and
+    #   closes every idle one before the swap; a reader whose file identity
+    #   (dev, inode) no longer matches the path is discarded on checkout, for
+    #   any replacement that bypassed the gate.
+    # - mmap: the whole file is mapped (address space only; pages become
+    #   resident as KNN touches them and stay clean, file-backed and
+    #   reclaimable), so a vector scan reads the page cache in place instead
+    #   of copying it through SQLite's private cache.
+    _READ_POOL_MAX = 4
+    _READ_POOL_MMAP_BYTES = 1 << 34    # 16 GiB: more than any store; SQLite clamps to its max
+
+    def _reader_pool(self):
+        pool = getattr(self, "_rpool", None)
+        if pool is None:
+            # setdefault-style under the gate's lock so two first callers
+            # cannot each install a pool.
+            with self._gate():
+                pool = getattr(self, "_rpool", None)
+                if pool is None:
+                    pool = self._rpool = {"lock": threading.Lock(), "idle": [], "gen": 0}
+        return pool
+
+    def _drop_readers(self) -> None:
+        """Close every idle pooled reader and invalidate any borrowed one."""
+        pool = self._reader_pool()
+        with pool["lock"]:
+            idle, pool["idle"] = pool["idle"], []
+            pool["gen"] += 1
+        for db, _gen, _ident in idle:
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
+
+    def _file_ident(self):
+        try:
+            st = self.path.stat()
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
+
+    @contextmanager
+    def _read(self):
+        """A pooled read-only connection, behind the restore gate.
+
+        Yields a connection in autocommit mode: run SELECTs and consume them
+        fully (fetchall/fetchone). Never write through it, and never leave a
+        cursor half-read: an active statement holds a read snapshot, which
+        would pin the WAL while the connection sits idle in the pool."""
+        cv = self._gate()
+        with cv:
+            if self._gate_closed:
+                raise StoreRestoringError("store is being restored")
+            self._gate_active += 1
+        entry = None
+        try:
+            entry = self._checkout_reader()
+            yield entry[0]
+        except BaseException:
+            if entry is not None:        # unknown state: do not reuse it
+                try:
+                    entry[0].close()
+                except sqlite3.Error:
+                    pass
+                entry = None
+            raise
+        finally:
+            if entry is not None:
+                self._checkin_reader(entry)
+            with cv:
+                self._gate_active -= 1
+                cv.notify_all()
+
+    def _checkout_reader(self):
+        pool = self._reader_pool()
+        ident = self._file_ident()
+        stale = []
+        found = None
+        with pool["lock"]:
+            gen = pool["gen"]
+            while pool["idle"]:
+                entry = pool["idle"].pop()       # LIFO: the warmest connection
+                if entry[1] == gen and entry[2] == ident:
+                    found = entry
+                    break
+                stale.append(entry)
+        for db, _g, _i in stale:
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
+        if found is not None:
+            return found
+        db = _open_db(self.path, read_only=True,
+                      mmap_bytes=self._READ_POOL_MMAP_BYTES,
+                      check_same_thread=False)
+        db.isolation_level = None
+        return (db, gen, ident)
+
+    def _checkin_reader(self, entry) -> None:
+        db = entry[0]
+        if db.in_transaction:            # defensive: a caller ran BEGIN
+            try:
+                db.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        pool = self._reader_pool()
+        with pool["lock"]:
+            if entry[1] == pool["gen"] and len(pool["idle"]) < self._READ_POOL_MAX:
+                pool["idle"].append(entry)
+                return
+        db.close()
 
     @contextmanager
     def _connect(self, *, write: bool = False, retries: int = _BEGIN_RETRIES,
@@ -2922,7 +3066,7 @@ class Store:
         result: dict[str, set[str]] = {r: set() for r in roots}
         gdrive_roots = [r for r in roots if r.startswith("gdrive-")]
         other_roots = [r for r in roots if not r.startswith("gdrive-")]
-        with self._connect() as db:
+        with self._read() as db:
             if gdrive_roots:
                 file_ids = [r[len("gdrive-"):] for r in gdrive_roots]
                 qs = ",".join("?" * len(file_ids))
@@ -4156,7 +4300,7 @@ class Store:
         return bool(r["n"]) and not r["u"]
 
     def vec_knn(self, query_vec: list[float], k: int) -> list[tuple[str, float]]:
-        with self._connect() as db:
+        with self._read() as db:
             cur = db.execute(
                 "SELECT c.doc_id, v.distance FROM vec_chunks v "
                 "JOIN chunks c ON c.rowid=v.rowid "
@@ -4240,11 +4384,21 @@ class Store:
         match = _fts_match_query(query)
         if not match:
             return []
-        sql = ("SELECT c.doc_id, bm25(fts_chunks) AS rank FROM fts_chunks "
-               "JOIN chunks c ON c.rowid=fts_chunks.rowid "
-               "WHERE fts_chunks MATCH ? ORDER BY rank LIMIT ?")
-        with self._connect() as db:
-            rows = db.execute(sql, (match, k)).fetchall()
+        # Rank inside FTS5 first, then join only the top rows to chunks. The
+        # old single-level `... JOIN chunks ... ORDER BY rank LIMIT ?` joined
+        # EVERY match before sorting: a chunks-row lookup per matching row,
+        # i.e. most of the 2 GB table for an OR query whose terms include
+        # "the"/"and". Measured on a copy of the live store (256k chunks), 8
+        # real-prompt OR queries: 12-24 s -> 1.0-2.7 s under memory pressure,
+        # identical (doc_id, rank) lists. The inner LIMIT over-fetches a few
+        # rows so an FTS row without a chunks row (none exist: every delete
+        # removes both in one transaction) still cannot shorten the result.
+        sql = ("SELECT c.doc_id, f.rank FROM "
+               "(SELECT rowid, bm25(fts_chunks) AS rank FROM fts_chunks "
+               " WHERE fts_chunks MATCH ? ORDER BY rank LIMIT ?) f "
+               "JOIN chunks c ON c.rowid=f.rowid ORDER BY f.rank")
+        with self._read() as db:
+            rows = db.execute(sql, (match, k + 16)).fetchall()[:k]
             if not rows:
                 # A real natural-language query rarely contains every one of its
                 # own words verbatim in the matching document (paraphrase,
@@ -4260,11 +4414,11 @@ class Store:
                 # flooded in unrelated documents that outscored the true match).
                 or_match = _fts_match_query(query, require_all=False)
                 if or_match and or_match != match:
-                    rows = db.execute(sql, (or_match, k)).fetchall()
+                    rows = db.execute(sql, (or_match, k + 16)).fetchall()[:k]
             return [(r["doc_id"], r["rank"]) for r in rows]
 
     def get_chunk(self, doc_id: str) -> dict | None:
-        with self._connect() as db:
+        with self._read() as db:
             try:
                 r = db.execute(
                     "SELECT doc_id,text,metadata,memory_tier,content_hash "
@@ -4320,7 +4474,7 @@ class Store:
         if not ids:
             return {}
         out: dict[str, dict] = {}
-        with self._connect() as db:
+        with self._read() as db:
             for batch in _chunked(ids, 500):
                 qs = ",".join("?" * len(batch))
                 try:

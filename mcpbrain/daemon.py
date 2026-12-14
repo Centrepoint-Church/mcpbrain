@@ -2367,8 +2367,10 @@ class Daemon:
                 hits = _route(self._store, self._embedder, query, limit,
                               home=home, **search_kwargs)
             else:
+                # The gate's KNN ran at hybrid_search's own depth: reuse it
+                # rather than scan the vector index a second time.
                 hits = hybrid_search(self._store, self._embedder, query, limit,
-                                     **search_kwargs)
+                                     vec_hits=knn, **search_kwargs)
         except Exception:  # noqa: BLE001 — recall must never raise into the prompt path
             log.warning("recall search failed for %r", query, exc_info=True)
             return []
