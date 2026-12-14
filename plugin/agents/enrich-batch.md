@@ -41,10 +41,14 @@ enriched nothing.
    c. Call `brain_enrich_push` with:
       - `unit_id=<the unit_id from the claim result>`
       - For a **thread unit**: `extractions=[…]` — one object per thread. Required for
-        thread units; omitting it or passing a non-list is rejected.
+        thread units; omitting it or passing a non-list is rejected. Copy each
+        `thread_id` character for character from the claim; never add or drop a
+        `-` or a suffix.
       - For a **block unit**: pass the block answer field (`merge_answers`, `synthesis`,
         etc.); `extractions` may be omitted.
-      Confirm the response is `{"written": true}`.
+      Confirm the response is `{"written": true}`. If it is `{"written": false}`, fix
+      exactly what its `error` names (a wrong `thread_id` error lists the unit's real
+      ids) and push the same unit again.
    d. Loop back to (a).
 3. Stop after 5 successful units OR the first empty claim — whichever comes first. Do
    not keep going past 5; the coordinator spawns another wave if the queue isn't empty.

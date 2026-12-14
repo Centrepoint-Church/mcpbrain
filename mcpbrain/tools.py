@@ -1575,6 +1575,26 @@ def push_input_schema() -> dict:
         "required": ["written"],
     },
 )
+def _unknown_thread_ids(home, unit_id: str, extractions: list):
+    """(valid_ids, bad_ids) when a thread unit's extractions name a thread_id
+    the unit does not hold; None when all match or the unit can't be read."""
+    import json as _json
+    try:
+        d = _json.loads((_units_dir(home) / f"{unit_id}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or d.get("kind") != "thread":
+        return None
+    valid = [str(t.get("thread_id")) for t in d.get("threads") or []
+             if isinstance(t, dict) and t.get("thread_id") is not None]
+    if not valid:
+        return None
+    bad = sorted({str(e["thread_id"]) for e in extractions
+                  if isinstance(e, dict) and e.get("thread_id") is not None
+                  and str(e["thread_id"]) not in valid})
+    return (valid, bad) if bad else None
+
+
 def make_brain_enrich_push(home: str):
     async def brain_enrich_push(unit_id: str = "", extractions: list | None = None,
                                 merge_answers: list | None = None,
@@ -1625,6 +1645,19 @@ def make_brain_enrich_push(home: str):
                     "error": "extractions must be a non-empty list for thread units; "
                              "pass merge_answers/synthesis for block units"}
         extractions = extractions if extractions is not None else []
+        # A thread_id the unit does not contain (a drainer typo: a stray trailing
+        # "-", a doubled suffix) used to be accepted here and only caught in the
+        # drain, which skips it and spends one of the unit's attempts. Reject it
+        # now, while the drainer can still fix it, naming the real ids. Only when
+        # the unit file is still on disk: a missing one says nothing about the
+        # ids, and the drain's own guard still covers that case.
+        bad_ids = _unknown_thread_ids(home, unit_id, extractions)
+        if bad_ids:
+            valid, bad = bad_ids
+            return {"written": False,
+                    "error": f"extraction thread_id(s) {bad} are not in unit "
+                             f"{unit_id}; its thread_ids are {valid}. Copy them "
+                             "exactly and push again."}
         try:
             inbox = Path(home) / "enrich_inbox"
             inbox.mkdir(parents=True, exist_ok=True)
