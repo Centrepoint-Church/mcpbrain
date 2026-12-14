@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -4385,6 +4386,61 @@ class Store:
                 moved += len(vecs)
         return moved
 
+    # OR-fallback pruning: a token in at least this fraction of indexed chunks
+    # is left out of the OR query. Why (measured 2026-12-15, copy of the live
+    # store, 256k chunks, 40 synthetic prompts): every prompt fell back to OR,
+    # and the OR of a prompt's words matched a median 187k chunks (73%) because
+    # of "the"/"to"/"and"/"what". bm25 then scores every matching row (one
+    # docsize lookup each): ~0.14-0.35 s of CPU per recall, the largest part of
+    # it, and four concurrent recalls on a box whose cores are already busy
+    # just share that CPU (4 processes scaled no better than 4 threads). With
+    # the 0.2 cap the OR query takes median 0.28 -> 0.06 s. Gold (30 cases,
+    # production path): recall@10 0.867 -> 0.867, MRR 0.569 -> 0.567; a 0.1
+    # cap cost MRR 0.021 (more than one rank step) and was rejected. The
+    # pruned words still count in the strict AND pass, which is unchanged.
+    # A word in fewer than FTS_OR_PRUNE_MIN_ROWS chunks is always kept: it is
+    # cheap to score, and in a small store every matching word is "common".
+    FTS_OR_MAX_DF = 0.2
+    FTS_OR_PRUNE_MIN_ROWS = 5000
+    _FTS_DF_TTL_S = 3600.0         # document frequencies drift slowly
+    _FTS_DF_MAX_TERMS = 20000      # bound the per-Store cache (~2 MB)
+
+    def _fts_or_terms(self, db, query: str) -> str:
+        """`query` without the tokens too common to help the OR fallback.
+
+        A token's frequency is FTS5's own count for the quoted token (so the
+        index's tokenizer decides what it matches), cached per Store for an
+        hour. Returns `query` unchanged when every token is common or the
+        counts cannot be read: the old OR query, never an empty one."""
+        toks = [t for t in query.split() if t]
+        if len(toks) < 2:
+            return query
+        now = time.monotonic()
+        cache = getattr(self, "_fts_df_cache", None)
+        if cache is None:
+            cache = self._fts_df_cache = {}
+        try:
+            n_key = ("", "N")
+            hit = cache.get(n_key)
+            if hit is None or now - hit[1] > self._FTS_DF_TTL_S:
+                hit = (db.execute("SELECT count(*) FROM fts_chunks_docsize").fetchone()[0], now)
+                cache[n_key] = hit
+            limit = max(self.FTS_OR_MAX_DF * hit[0], self.FTS_OR_PRUNE_MIN_ROWS)
+            keep = []
+            for t in toks:
+                hit = cache.get(t)
+                if hit is None or now - hit[1] > self._FTS_DF_TTL_S:
+                    if len(cache) >= self._FTS_DF_MAX_TERMS:
+                        cache.clear()
+                    hit = (db.execute("SELECT count(*) FROM fts_chunks WHERE fts_chunks MATCH ?",
+                                      (_fts_match_query(t),)).fetchone()[0], now)
+                    cache[t] = hit
+                if hit[0] < limit:
+                    keep.append(t)
+        except sqlite3.Error:
+            return query
+        return " ".join(keep) if keep else query
+
     def fts_search(self, query: str, k: int) -> list[tuple[str, float]]:
         match = _fts_match_query(query)
         if not match:
@@ -4417,7 +4473,8 @@ class Store:
                 # worse than plain AND (plain OR-always regressed 2 cases from
                 # RR 1.0 to ~0.1-0.3 — generic terms like "financial statement"
                 # flooded in unrelated documents that outscored the true match).
-                or_match = _fts_match_query(query, require_all=False)
+                or_match = _fts_match_query(self._fts_or_terms(db, query),
+                                            require_all=False)
                 if or_match and or_match != match:
                     rows = db.execute(sql, (or_match, k + 16)).fetchall()[:k]
             return [(r["doc_id"], r["rank"]) for r in rows]

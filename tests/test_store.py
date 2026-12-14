@@ -1383,6 +1383,52 @@ def test_fts_match_query_require_all_false_joins_with_or(tmp_path):
     assert _fts_match_query("alpha beta", require_all=False) == '"alpha" OR "beta"'
 
 
+def _fts_corpus(tmp_path, texts, monkeypatch):
+    # These corpora are tiny: drop the absolute floor so the 20% rule applies.
+    monkeypatch.setattr(Store, "FTS_OR_PRUNE_MIN_ROWS", 0)
+    s = Store(tmp_path / "b.sqlite3", dim=4)
+    s.init()
+    for i, text in enumerate(texts):
+        s.upsert_chunk(f"note-{i}", text, f"h{i}", {})
+        s.write_embedding(_rowid_for(s, f"note-{i}"), [0.0, 0.0, 0.0, 0.0])
+    return s
+
+
+def test_fts_or_fallback_leaves_out_words_in_a_fifth_of_the_corpus(tmp_path, monkeypatch):
+    """The OR fallback scores every chunk any query word matches; a word like
+    "the" matched most of the live corpus and made bm25 the largest CPU cost
+    of a recall. Words in >= FTS_OR_MAX_DF of the chunks are left out of the
+    OR query, so a chunk that shares only such a word is no longer a hit."""
+    texts = ([f"the weekly roster entry {i}" for i in range(8)]
+             + ["Northgate Trust grant acquittal report", "plain unrelated words"])
+    s = _fts_corpus(tmp_path, texts, monkeypatch)
+
+    hits = [d for d, _ in s.fts_search("the Northgate acquittal deadline", 10)]
+
+    assert hits == ["note-8"]
+    with s._read() as db:
+        assert s._fts_or_terms(db, "the Northgate acquittal") == "Northgate acquittal"
+
+
+def test_fts_or_fallback_keeps_the_whole_query_when_every_word_is_common(tmp_path, monkeypatch):
+    """Pruning must never leave an empty OR query: if every word is common the
+    fallback runs the old OR of all of them."""
+    s = _fts_corpus(tmp_path, [f"the weekly roster entry {i}" for i in range(8)], monkeypatch)
+
+    with s._read() as db:
+        assert s._fts_or_terms(db, "the weekly") == "the weekly"
+        assert s._fts_or_terms(db, "the holiday") == "holiday"
+
+
+def test_fts_strict_and_pass_still_uses_the_common_words(tmp_path, monkeypatch):
+    """Only the OR fallback is pruned: a query whose every word (common ones
+    included) is in a chunk still matches through the strict AND pass."""
+    texts = [f"the weekly roster entry {i}" for i in range(8)] + ["the acquittal is due"]
+    s = _fts_corpus(tmp_path, texts, monkeypatch)
+
+    assert [d for d, _ in s.fts_search("the acquittal", 10)] == ["note-8"]
+
+
 # --- enrich_payloads schema migration (Task 3) --------------------------
 
 def test_init_creates_the_file_keyed_enrich_payloads_table(tmp_path):

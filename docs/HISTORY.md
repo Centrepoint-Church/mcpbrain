@@ -689,6 +689,25 @@ for text that was in the store.
   daemon.search reuses the off-topic gate's KNN instead of scanning twice. Gold unchanged
   (30 cases: recall@10 0.867 / MRR 0.569); serial recall on a compacted copy 0.6-0.9s median.
   Four concurrent recalls are CPU-bound and not faster (open).
+- **Concurrent recall** (2026-12-15). Not the GIL, the pool or a SQLite mutex: four
+  *processes* running the OR-fallback FTS query scaled no better than four threads (wall
+  4.7 s vs 4.6 s, serial 7.4 s). The Mac has 4 performance cores and a load average of ~6-8
+  (the daemon itself often at 100%), so concurrent recalls share the few free cores. The fix
+  is less CPU per recall. Every synthetic prompt fell back from AND to OR, and the OR of a
+  prompt's words matched a median 73% of chunks ("the", "to", "what"), each scored by bm25
+  with a docsize lookup. The OR fallback now leaves out words in >= 20% of chunks
+  (`Store.FTS_OR_MAX_DF`, floor 5000 rows; counts from FTS5 itself, cached an hour). Gold
+  recall@10 0.867 -> 0.867, MRR 0.569 -> 0.567 (a 10% cap cost 0.021 and was rejected).
+  Copy of the live store, full recall path, 40 prompts x 2: 1 caller median 0.45 -> 0.18 s,
+  4 callers median 1.93 -> 0.79 s / p90 2.43 -> 1.14 s. Duplicate in-flight queries were not
+  cached: the hook fires once per prompt and brain_search sends Claude's own query, so
+  nothing showed identical concurrent queries. Vector KNN (~0.1 s serial) is the remaining
+  cost; numpy over an in-memory matrix would add ~0.39 GB (float32) to the daemon.
+  **Found, not fixed:** FTS5 `contentless_delete=1` (SQLite 3.50.4) never decrements its
+  total row count on DELETE, and every rewrite is a DELETE + INSERT. The live index's
+  averages record says 1.59M rows for 256k chunks, so bm25's IDF and average length are
+  off (common words weigh too much). Rebuilding the FTS index would reset it; the ranking
+  change needs its own gold run.
 - **Daemon memory ~3 GB** (`9f835d66`, `dd607740`). Not a leak: onnxruntime's CPU arena grows
   to the largest batch and never shrinks, and fastembed defaulted to 256 passages per run.
   `embed.PASSAGE_BATCH = 16` (4.1 GB -> 0.39 GB, same speed), and a gate admits one
