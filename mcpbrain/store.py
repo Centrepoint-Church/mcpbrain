@@ -1270,10 +1270,10 @@ class Store:
             ):
                 db.execute(f"CREATE INDEX IF NOT EXISTS {_idx_name} "
                            f"ON chunks({_meta_extract(_idx_path)})")
-            # inbound_chunks_since (the waiting-on sweep, every cycle) range-filters
-            # on COALESCE(date,date_iso); index the SAME expression so the range
-            # plans as a SEARCH (~2.9s SCAN -> ~tens of ms). Expression must match
-            # inbound_chunks_since's date_expr byte-for-byte.
+            # Built for the waiting-on sweep's old date-range cursor; the sweep
+            # now pages by rowid (inbound_chunks_after), so nothing reads this
+            # index. Dropping it is a schema change left for a deliberate
+            # cleanup (tests/test_metadata_jsonb.py still pins its expression).
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chunks_inbound_date ON chunks("
                 f"COALESCE({_meta_extract('$.date')},"
@@ -7866,56 +7866,53 @@ class Store:
                 (now, cleared_by_doc_id, now, action_id),
             )
 
-    def inbound_chunks_since(self, cursor: str | None) -> list[dict]:
-        """Return inbound chunks with metadata date > cursor.
-
-        The date filter is pushed into SQL (json_extract over metadata.date, then
-        metadata.date_iso) so a sweep no longer loads and JSON-parses the entire
-        chunks table every cycle — only chunks newer than the cursor come back.
-        cursor is an ISO date string or None (returns all inbound chunks). Chunks
-        with no date are excluded when a cursor is set (NULL > cursor is NULL),
-        included when cursor=None.
-
-        SENT chunks are excluded in Python on the reduced set (labels may be a
-        JSON array or a comma string, awkward to test in SQL).
-
-        Note: the cursor uses strict `>`. With day-granular dates a same-day
-        arrival after the cursor advances would be skipped; clearing is idempotent
-        so a future move to `>=` (re-scanning the boundary day) would be safe. At
-        larger corpus sizes, add a generated-column index on the extracted date.
-        """
-        date_expr = f"COALESCE({_meta_extract('$.date')}, {_meta_extract('$.date_iso')})"
+    def max_chunk_rowid(self) -> int:
         with self._connect() as db:
-            if cursor:
-                rows = db.execute(
-                    f"SELECT rowid, doc_id, text, metadata FROM chunks "
-                    f"WHERE metadata IS NOT NULL AND {date_expr} > ?",
-                    (cursor,),
-                ).fetchall()
-            else:
-                rows = db.execute(
-                    "SELECT rowid, doc_id, text, metadata FROM chunks "
-                    "WHERE metadata IS NOT NULL",
-                ).fetchall()
-        results = []
+            return db.execute("SELECT coalesce(max(rowid), 0) FROM chunks").fetchone()[0]
+
+    def inbound_chunks_after(self, after_rowid: int, upto_rowid: int, *,
+                             page: int = 500) -> tuple[list[dict], int | None]:
+        """One page of inbound Gmail chunks with after_rowid < rowid <= upto_rowid,
+        in rowid order: {rowid, doc_id, metadata}, no text.
+
+        The waiting-on sweep's cursor is the chunks rowid, i.e. ingest order.
+        It used to be the newest metadata.date, but Gmail dates are RFC 2822
+        strings ("Wed, 9 Sep 2026 ..."), so `date > cursor` compared weekday
+        names: once the cursor reached a "Wed, 9 ..." date, almost every newer
+        email compared below it and the sweep stopped. A far-future date froze it the
+        same way. With cursor=None it fetched every chunk's text (~1 GB of
+        Python objects) in one fetchall.
+
+        The source filter is in SQL; SENT is dropped here (labels may be a
+        JSON array or a comma string). reconcile reads metadata only, so text
+        is never fetched. Returns (chunks, last_rowid): last_rowid is the
+        highest rowid this page scanned (None when the page was empty), so
+        the caller pages on even when every row was dropped.
+        """
+        rows_out: list[dict] = []
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT rowid, doc_id, metadata FROM chunks "
+                f"WHERE rowid > ? AND rowid <= ? AND {_meta_extract('$.source_type')} = 'gmail' "
+                "ORDER BY rowid LIMIT ?",
+                (int(after_rowid), int(upto_rowid), int(page))).fetchall()
         for r in rows:
             try:
                 meta = json.loads(r["metadata"])
-            except Exception:
+            except (TypeError, ValueError):
+                meta = None
+            if not isinstance(meta, dict):
                 continue
-            # Skip SENT chunks.
             labels = meta.get("labels", [])
             if isinstance(labels, str):
-                labels = json.loads(labels) if labels.startswith("[") else labels.split(",")
+                try:
+                    labels = json.loads(labels) if labels.startswith("[") else labels.split(",")
+                except ValueError:
+                    labels = []
             if "SENT" in labels:
                 continue
-            results.append({
-                "rowid": r["rowid"],
-                "doc_id": r["doc_id"],
-                "text": r["text"],
-                "metadata": meta,
-            })
-        return results
+            rows_out.append({"rowid": r["rowid"], "doc_id": r["doc_id"], "metadata": meta})
+        return rows_out, (rows[-1]["rowid"] if rows else None)
 
     # --- B3 salience methods (Phase 2, 2026-06-23) ----------------------------
 

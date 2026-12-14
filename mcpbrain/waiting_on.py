@@ -113,23 +113,49 @@ def _trigger_reextract(store, thread_id: str | None, now: str) -> None:
     store.set_stale_reextract(thread_id, sig, now)
 
 
+# The sweep's cursor: the highest chunks rowid already reconciled (ingest
+# order). The old "waiting_on_cursor" (newest metadata.date) compared RFC 2822
+# date strings as text and stopped advancing. An install that has the legacy
+# key but not this one already swept its history, so it starts at the newest
+# rowid rather than re-reading years of mail (which would clear every open
+# wait whose person had ever written).
+CURSOR_KEY = "waiting_on_rowid_cursor"
+_LEGACY_CURSOR_KEY = "waiting_on_cursor"
+_PAGE = 500
+
+
 def run(store, *, now: str | None = None, identity: str | None = None) -> dict:
-    """Periodic reconcile sweep over new inbound chunks."""
+    """Periodic reconcile sweep over inbound Gmail chunks ingested since the
+    last sweep, streamed in rowid pages (bounded memory on a fresh install,
+    where the cursor starts at 0 and every inbound chunk is visited once).
+
+    The cursor is saved after each page, so an interrupted sweep resumes
+    where it stopped. Rowid order is ingest order, so a wrong or far-future
+    Date header cannot hold the cursor back. A re-chunked old message gets a
+    new rowid and is seen again; reconcile has no date guard (waiting_on_set_at
+    is extraction time, which can lag the reply by days), the same as the
+    old cursor=None path.
+    """
     if now is None:
         now = datetime.now(timezone.utc).isoformat()
 
-    cursor = store.get_meta("waiting_on_cursor")
-    chunks = store.inbound_chunks_since(cursor)
-
-    cleared = reconcile(store, chunks, now=now, identity=identity)
-
-    # Advance cursor to the newest chunk's date
-    if chunks:
-        newest_date = max(
-            (c["metadata"].get("date") or c["metadata"].get("date_iso") or "")
-            for c in chunks
-        )
-        if newest_date:
-            store.set_meta("waiting_on_cursor", newest_date)
+    upto = store.max_chunk_rowid()
+    raw = store.get_meta(CURSOR_KEY)
+    if raw is None and store.get_meta(_LEGACY_CURSOR_KEY) is not None:
+        store.set_meta(CURSOR_KEY, str(upto))
+        return {"cleared": 0}
+    try:
+        cursor = int(raw or 0)
+    except (TypeError, ValueError):
+        cursor = 0
+    cleared = 0
+    while cursor < upto:
+        chunks, last = store.inbound_chunks_after(cursor, upto, page=_PAGE)
+        if chunks:
+            cleared += reconcile(store, chunks, now=now, identity=identity)
+        # Every gmail row up to `last` is done; with an empty page nothing
+        # inbound remains up to `upto`, so the cursor can skip to it.
+        cursor = last if last is not None else upto
+        store.set_meta(CURSOR_KEY, str(cursor))
 
     return {"cleared": cleared}

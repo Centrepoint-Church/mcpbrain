@@ -1,7 +1,7 @@
 """Tests for mcpbrain.waiting_on — Phase 3 Task 5.
 
 Sub-task 5.1: _matches / reconcile (match + clear logic).
-Sub-task 5.2: store.inbound_chunks_since + run entry point.
+Sub-task 5.2: store.inbound_chunks_after + run entry point (rowid cursor).
 """
 
 import json
@@ -63,9 +63,11 @@ def _make_chunk(doc_id="chunk-1", sender_name="Dana Okafor", sender_entity_id=""
     return {"doc_id": doc_id, "text": "test", "metadata": meta}
 
 
-def _insert_chunk(store, doc_id, date="2026-06-01", sender="Dana Okafor", labels=None):
+def _insert_chunk(store, doc_id, date="2026-06-01", sender="Dana Okafor", labels=None,
+                  source_type="gmail"):
     """Insert a chunk directly into the store's chunks table."""
-    meta = json.dumps({"sender": sender, "date": date, "labels": labels or []})
+    meta = json.dumps({"sender": sender, "date": date, "labels": labels or [],
+                       "source_type": source_type})
     with store._connect() as db:
         db.execute(
             "INSERT INTO chunks(doc_id, text, content_hash, metadata) VALUES(?,?,?,?)",
@@ -233,45 +235,49 @@ def test_reconcile_no_chunks_no_op(store):
 
 
 # ---------------------------------------------------------------------------
-# Sub-task 5.2 — inbound_chunks_since tests
+# Sub-task 5.2 — inbound_chunks_after tests
 # ---------------------------------------------------------------------------
 
-def test_recent_inbound_chunks_since_returns_newer(store):
-    """inbound_chunks_since(cursor) returns chunks with date > cursor only."""
-    _insert_chunk(store, "old-1", date="2026-05-01")
-    _insert_chunk(store, "new-1", date="2026-06-01")
-    _insert_chunk(store, "new-2", date="2026-06-02")
-
-    results = store.inbound_chunks_since("2026-05-31")
-    doc_ids = {r["doc_id"] for r in results}
-    assert "new-1" in doc_ids
-    assert "new-2" in doc_ids
-    assert "old-1" not in doc_ids
+def _rowid(store, doc_id):
+    with store._connect() as db:
+        return db.execute("SELECT rowid FROM chunks WHERE doc_id=?", (doc_id,)).fetchone()[0]
 
 
-def test_recent_inbound_chunks_since_none_returns_all_inbound(store):
-    """cursor=None returns all inbound chunks (no SENT filter)."""
-    _insert_chunk(store, "a", date="2026-01-01")
-    _insert_chunk(store, "b", date="2026-02-01")
-    _insert_chunk(store, "c-sent", date="2026-03-01", labels=["SENT"])
-
-    results = store.inbound_chunks_since(None)
-    doc_ids = {r["doc_id"] for r in results}
-    assert "a" in doc_ids
-    assert "b" in doc_ids
-    # SENT excluded
-    assert "c-sent" not in doc_ids
+def test_inbound_chunks_after_is_a_rowid_window_without_text(store):
+    _insert_chunk(store, "a")
+    _insert_chunk(store, "b")
+    _insert_chunk(store, "c")
+    chunks, last = store.inbound_chunks_after(_rowid(store, "a"), _rowid(store, "b"))
+    assert [c["doc_id"] for c in chunks] == ["b"]
+    assert last == _rowid(store, "b")
+    assert "text" not in chunks[0]
+    assert chunks[0]["metadata"]["sender"] == "Dana Okafor"
 
 
-def test_recent_inbound_chunks_excludes_sent(store):
-    """SENT chunks are excluded even when newer than cursor."""
-    _insert_chunk(store, "inbound-1", date="2026-06-01")
-    _insert_chunk(store, "sent-1", date="2026-06-02", labels=["SENT"])
+def test_inbound_chunks_after_keeps_gmail_inbound_only(store):
+    _insert_chunk(store, "in")
+    _insert_chunk(store, "sent", labels=["SENT"])
+    _insert_chunk(store, "sent-str", labels="INBOX,SENT")
+    _insert_chunk(store, "drive", source_type="gdrive")
+    _insert_chunk(store, "digest", source_type="gmail_enriched_v2")
+    chunks, last = store.inbound_chunks_after(0, store.max_chunk_rowid())
+    assert [c["doc_id"] for c in chunks] == ["in"]
+    # SENT rows were scanned, so the page still reports them as covered.
+    assert last == _rowid(store, "sent-str")
 
-    results = store.inbound_chunks_since("2026-05-31")
-    doc_ids = {r["doc_id"] for r in results}
-    assert "inbound-1" in doc_ids
-    assert "sent-1" not in doc_ids
+
+def test_inbound_chunks_after_pages(store):
+    for i in range(7):
+        _insert_chunk(store, f"m{i}")
+    got, cursor, upto = [], 0, store.max_chunk_rowid()
+    while True:
+        chunks, last = store.inbound_chunks_after(cursor, upto, page=3)
+        if last is None:
+            break
+        assert len(chunks) <= 3
+        got += [c["doc_id"] for c in chunks]
+        cursor = last
+    assert got == [f"m{i}" for i in range(7)]
 
 
 # ---------------------------------------------------------------------------
@@ -289,9 +295,8 @@ def test_waiting_on_run_clears_and_advances_cursor(store):
     result = run(store, now=now)
 
     assert result["cleared"] == 1
-    # Cursor should now be set
-    cursor = store.get_meta("waiting_on_cursor")
-    assert cursor == "2026-06-01"
+    # Cursor is the newest chunks rowid swept
+    assert store.get_meta("waiting_on_rowid_cursor") == str(store.max_chunk_rowid())
 
 
 def test_waiting_on_run_advances_cursor_so_second_run_sees_no_new(store):
@@ -303,7 +308,7 @@ def test_waiting_on_run_advances_cursor_so_second_run_sees_no_new(store):
 
     # First run: clears
     run(store, now=now)
-    # Second run: cursor is at 2026-06-01, chunk date == cursor, not > cursor -> no new chunks
+    # Second run: the cursor is past the chunk's rowid -> no new chunks
     result = run(store, now=now)
     assert result["cleared"] == 0
 
@@ -348,3 +353,61 @@ def test_apply_to_reconcile_round_trip(store):
             "WHERE text='Confirm the venue booking.'").fetchone()
     assert row["waiting_on"] is None
     assert row["reply_received"] == 1
+
+
+def test_rfc2822_and_future_dates_do_not_freeze_the_sweep(store):
+    """The old cursor was the newest metadata.date compared as TEXT. Gmail
+    dates are RFC 2822 ("Wed, 9 Sep ..."), so the cursor sat on the
+    lexically largest weekday and later mail compared below it; a far-future
+    date froze it the same way. The rowid cursor ignores dates."""
+    _insert_chunk(store, "future", date="Wed, 9 Sep 2099 23:54:30 -0700", sender="Priya Anand")
+    run(store, now=datetime.now(timezone.utc).isoformat())
+    _insert_chunk(store, "reply", date="Mon, 14 Dec 2026 09:00:00 +0800", sender="Dana Okafor")
+    _add_action(store, waiting_on="Dana Okafor")
+    assert run(store, now=datetime.now(timezone.utc).isoformat()) == {"cleared": 1}
+
+
+def test_cursor_skips_trailing_non_gmail_rows(store, monkeypatch):
+    _insert_chunk(store, "m")
+    for i in range(5):
+        _insert_chunk(store, f"drive{i}", source_type="gdrive")
+    run(store, now=datetime.now(timezone.utc).isoformat())
+    assert store.get_meta("waiting_on_rowid_cursor") == str(store.max_chunk_rowid())
+    calls = []
+    real = store.inbound_chunks_after
+    monkeypatch.setattr(store, "inbound_chunks_after",
+                        lambda *a, **k: calls.append(a) or real(*a, **k))
+    run(store, now=datetime.now(timezone.utc).isoformat())
+    assert calls == []               # nothing new: no scan at all
+
+
+def test_sweep_streams_pages_and_saves_the_cursor_per_page(store, monkeypatch):
+    import mcpbrain.waiting_on as wo
+    monkeypatch.setattr(wo, "_PAGE", 2)
+    for i in range(5):
+        _insert_chunk(store, f"m{i}", sender="Marcus Reyes")
+    _insert_chunk(store, "reply", sender="Dana Okafor")
+    _add_action(store, waiting_on="Dana Okafor")
+    saved = []
+    real_set = store.set_meta
+
+    def spy(k, v):
+        if k == wo.CURSOR_KEY:
+            saved.append(v)
+        real_set(k, v)
+    monkeypatch.setattr(store, "set_meta", spy)
+    assert run(store, now=datetime.now(timezone.utc).isoformat()) == {"cleared": 1}
+    assert len(saved) == 3 and saved[-1] == str(_rowid(store, "reply"))
+
+
+def test_upgrade_from_the_date_cursor_starts_at_the_newest_rowid(store):
+    """An install that already swept with the old date cursor must not
+    re-read its whole mail history: that would clear every open wait whose
+    person had ever written."""
+    _insert_chunk(store, "old-mail", sender="Dana Okafor")
+    store.set_meta("waiting_on_cursor", "Wed, 9 Sep 2026 23:54:30 -0700")
+    _add_action(store, waiting_on="Dana Okafor")
+    assert run(store, now=datetime.now(timezone.utc).isoformat()) == {"cleared": 0}
+    assert store.get_meta("waiting_on_rowid_cursor") == str(_rowid(store, "old-mail"))
+    _insert_chunk(store, "new-reply", sender="Dana Okafor")
+    assert run(store, now=datetime.now(timezone.utc).isoformat()) == {"cleared": 1}
