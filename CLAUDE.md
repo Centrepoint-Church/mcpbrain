@@ -160,7 +160,7 @@ their docstring: read it before changing them.
 - Seed dangling rows with a raw `sqlite3` connection (the store enables FKs at
   connect, and `PRAGMA foreign_keys=OFF` inside a transaction is a no-op).
 - Gold gate: `tests/eval/run_eval.py --gold` on the production path. Live store
-  2026-10-27: recall@10 0.900 / MRR 0.601. A change must not lose recall@10 and
+  2026-12-14 (30 cases): recall@10 0.867 / MRR 0.569. A change must not lose recall@10 and
   must not drop MRR by more than one rank step.
 
 ## Current state
