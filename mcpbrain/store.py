@@ -4675,7 +4675,85 @@ class Store:
             return meta if isinstance(meta, dict) else {}
         return None
 
-    def read_doc(self, doc_id: str) -> dict | None:
+    # Which chunks make up one source, per scope kind: (metadata path, doc_id
+    # prefix). The prefix is a hard boundary, not an optimisation: a meeting
+    # (anarlog-) chunk carries the calendar event_id it was recorded against,
+    # and an `enriched-` digest carries its thread's thread_id, so a bare
+    # metadata match would pull a meeting into a calendar read and synthetic
+    # digest text into a Gmail thread (CLAUDE.md: meetings never surface as
+    # calendar or Gmail content).
+    _SCOPE_FILTERS = {
+        "file": ("$.file_id", "gdrive-%"),
+        "message": ("$.message_id", "gmail-%"),
+        "thread": ("$.thread_id", "gmail-%"),
+        "event": ("$.event_id", "cal-%"),
+        "session": ("$.session_id", "anarlog-%"),
+        "note": ("$.note_id", "note-%"),
+    }
+
+    def scope_chunks(self, kind: str, key: str, *,
+                     attachment_text: bool = True) -> list[dict]:
+        """Every chunk of one source (a Drive file, a Gmail message or thread,
+        a calendar event, a meeting session, a chunked note) as
+        {doc_id, text, metadata}, in no particular order -- callers sort.
+
+        attachment_text=False blanks the text of Gmail attachment chunks in SQL
+        (a thread read lists attachment names, and one thread holds up to
+        ~2k attachment chunks). Pooled read; index-backed by the matching
+        json_extract expression index.
+        """
+        path, prefix = self._SCOPE_FILTERS[kind]
+        if not key:
+            return []
+        text_col = ("text" if attachment_text
+                    else "CASE WHEN instr(doc_id,'-att-')>0 THEN '' ELSE text END")
+        with self._read() as db:
+            rows = db.execute(
+                f"SELECT doc_id, {text_col} AS text, metadata FROM chunks "
+                f"WHERE {_meta_extract(path)} = ? AND doc_id LIKE ?",
+                (key, prefix)).fetchall()
+        return [{"doc_id": r["doc_id"], "text": r["text"] or "",
+                 "metadata": json.loads(r["metadata"])} for r in rows]
+
+    def thread_summaries(self, thread_ids) -> dict[str, dict]:
+        """Batched thread_context rows for a list of search hits: one pooled
+        connection, one IN query per 500 ids. {thread_id: {subject, summary,
+        contextual_summary, email_count}}; ids with no row are absent.
+
+        (doc_context is not consulted: no writer has ever filled it and init()
+        no longer creates it -- only legacy stores carry the empty table.)
+        """
+        tids = [t for t in dict.fromkeys(thread_ids) if t]
+        out: dict[str, dict] = {}
+        if not tids:
+            return out
+        with self._read() as db:
+            for batch in _chunked(tids, 500):
+                qs = ",".join("?" * len(batch))
+                for r in db.execute(
+                        "SELECT thread_id, subject, summary, contextual_summary, "
+                        f"email_count FROM thread_context WHERE thread_id IN ({qs})",
+                        batch).fetchall():
+                    out[r["thread_id"]] = {
+                        "subject": r["subject"] or "", "summary": r["summary"] or "",
+                        "contextual_summary": r["contextual_summary"] or "",
+                        "email_count": r["email_count"] or 0}
+        return out
+
+    def read_doc(self, doc_id: str, *, scope: str = "chunk",
+                 max_chars: int | None = None, offset: int = 0) -> dict | None:
+        """brain_read. scope="chunk" (the default) is the single-chunk read
+        below; "document" / "thread" assemble the whole file / note / Gmail
+        thread the chunk belongs to, paged by max_chars + offset (see
+        mcpbrain.source_view.read_scoped). Both brain_read dispatch sites call
+        this one method with the same arguments."""
+        if scope and scope != "chunk":
+            from mcpbrain.source_view import read_scoped
+            return read_scoped(self, doc_id, scope, max_chars=max_chars,
+                               offset=offset)
+        return self._read_chunk(doc_id)
+
+    def _read_chunk(self, doc_id: str) -> dict | None:
         """get_chunk(doc_id), transparently reassembling a chunked note.
 
         get_chunk covers every ordinary case -- email/drive/calendar chunks,

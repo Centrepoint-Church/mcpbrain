@@ -25,6 +25,7 @@ from mcpbrain.tools import (
     GRAPH_MAX_HOPS,
     _ROUTINES,
     _routine_instructions,
+    brain_read_kwargs,
     make_brain_action_create,
     make_brain_action_update,
     make_brain_actions,
@@ -1042,9 +1043,11 @@ def build_server(store, draft_store, client, home: str):
             # First tool routed through the daemon (Phase 4). The lambda is the
             # kill-switch path only: with the flag on, run_tool never calls it and
             # this branch touches no Store. read_doc (not a bare get_chunk)
-            # transparently reassembles a chunked note -- see Store.read_doc.
+            # transparently reassembles a chunked note, and with scope=
+            # "document"/"thread" the whole source -- see Store.read_doc.
             out = await run_tool(name, arguments,
-                                 lambda: store.read_doc(arguments["doc_id"]))
+                                 lambda: store.read_doc(arguments["doc_id"],
+                                                        **brain_read_kwargs(arguments)))
         elif name == "brain_context":
             out = await run_tool(name, arguments, lambda: context(
                 entity=arguments.get("entity", ""),

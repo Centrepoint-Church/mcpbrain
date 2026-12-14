@@ -2159,6 +2159,7 @@ class Daemon:
             # imports it: mcpbrain.tools is mcp-free precisely so this process can
             # read the tool layer without paying the protocol stack's import.
             from mcpbrain.tools import (
+                brain_read_kwargs,
                 make_brain_actions,
                 make_brain_context,
                 make_brain_draft_save,
@@ -2196,7 +2197,8 @@ class Daemon:
             # declare(...) comment in mcpbrain/tools.py), so its handler is that
             # same call.
             self._tool_handlers = {
-                "brain_read": lambda a: store.read_doc(a["doc_id"]),
+                "brain_read": lambda a: store.read_doc(a["doc_id"],
+                                                       **brain_read_kwargs(a)),
                 "brain_context": lambda a: context(
                     entity=a.get("entity", ""),
                     mode=a.get("mode", "profile"),
@@ -2319,7 +2321,8 @@ class Daemon:
         """Semantic recall for the UserPromptSubmit hook (via /api/recall).
 
         Read-only and best-effort: returns compact {doc_id, score, distance,
-        text} dicts, or [] on any failure — recall must never break a prompt.
+        text, source} dicts (`source`: see mcpbrain.source_view.describe), or
+        [] on any failure — recall must never break a prompt.
 
         Absolute off-topic gate: embed the query once, take the nearest chunk's
         L2 distance, and if even that is past `recall_max_distance` the query is
@@ -2400,11 +2403,23 @@ class Daemon:
                         "score": round(float(c.get("score") or 0.0), 3),
                         "distance": _distance(c),
                         "text": c.get("text") or ""} for c in hits]
+        # Each hit is one chunk; `source` says what it is a piece of (kind,
+        # title/subject, date, sender or file + link, thread/file id, thread
+        # summary) so a caller can tell hits apart and brain_read the whole
+        # document/thread. Built from the metadata already fetched for ranking
+        # plus one batched summary query, AFTER the ranking is final.
+        from mcpbrain.source_view import attach_sources, sources_for
+        try:
+            sources = sources_for(self._store, hits)
+        except Exception:  # noqa: BLE001 — recall must never raise
+            log.warning("recall source description failed", exc_info=True)
+            sources = {}
         from mcpbrain.retrieval_expand import maybe_expand
         try:
-            return maybe_expand(self._store, result_hits, home=home, expand=expand)
+            out = maybe_expand(self._store, result_hits, home=home, expand=expand)
         except Exception:  # noqa: BLE001 — recall must never raise
-            return result_hits
+            out = result_hits
+        return attach_sources(out, sources)
 
     def _resolve_google_account(self, token_file) -> str:
         """Return the connected Google account email, resolving lazily.

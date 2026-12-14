@@ -1088,6 +1088,7 @@ def render_project_instructions(cfg: dict) -> str:
     return f"""\
 You're {full}'s assistant{ident} working from here on. Memory + tools come from the mcpbrain MCP server:
 - brain_search / brain_context / brain_actions — recall by meaning, profile a person/org, see what's open
+- brain_read — each brain_search hit is one excerpt with a `source` (what it's from); for the full context read it with scope="thread" (the whole email thread) or scope="document" (the whole file/note)
 - brain_graph — traverse the relationship graph: "how is X connected to Y?", "who are the key people around <org>?", "everyone within 2 hops of …" — use hops=2 for broader reach; at_time="YYYY-MM-DD" for time-travel
 - brain_context(mode="communities") — list detected clusters/circles; brain_context(mode="communities", community_id=N) — who's in cluster N; use when asked "what are the main groups here?" or "which circle is X in?"
 - brain_draft_context / brain_draft_save — draft email in my voice (use the draft-reply skill for the full pipeline)

@@ -33,6 +33,7 @@ _LIMIT = 4              # max hits requested from the daemon
 _KEEP = 3              # max hits actually injected
 _SNIPPET = 200         # max chars per injected snippet
 _MAX_TOTAL = 1200      # hard cap on total injected chars
+_LABEL_MAX = 100       # max chars of the "(kind · date · title)" label per hit
 _EXPANDED_MAX_TOTAL = 4000   # daemon-side expand_hits char_budget default (see config.expand_params)
 _TIMEOUT_S = 3.0       # fail-open latency budget for the loopback call. Was 1.2s,
                        # but a cold daemon call (first hit after ~45s+ idle — the
@@ -277,6 +278,28 @@ def _detect_quoteback(home: str, transcript_path: str, state: dict,
     return newly, bucket, bucket_ids
 
 
+def _label(source) -> str:
+    """A short "(kind · date · title — sender)" tag for one hit, from the
+    daemon's `source` block, capped at _LABEL_MAX chars so injection stays
+    bounded. "" when the hit carries no source."""
+    if not isinstance(source, dict):
+        return ""
+    bits = [str(source.get("kind") or "")]
+    date = str(source.get("date") or "")[:10]
+    if date:
+        bits.append(date)
+    title = " ".join(str(source.get("title") or "").split())
+    if title:
+        bits.append(title)
+    label = " · ".join(b for b in bits if b)
+    sender = " ".join(str(source.get("from") or "").split())
+    if sender:
+        label += f" — {sender}"
+    if len(label) > _LABEL_MAX:
+        label = label[: _LABEL_MAX - 1].rstrip() + "…"
+    return label
+
+
 def _format_context(results: list[dict], seen: set, *, expanded: bool = False) -> tuple[str, dict]:
     """Filter, de-dup and cap recall hits into an injectable block.
 
@@ -320,11 +343,14 @@ def _format_context(results: list[dict], seen: set, *, expanded: bool = False) -
             snippet = " ".join((r.get("text") or "").split())[:_SNIPPET].strip()
         if not snippet:
             continue
+        label = _label(r.get("source"))
+        line = f"- ({label}) {snippet}" if label else f"- {snippet}"
         if not expanded:
-            if total + len(snippet) > _MAX_TOTAL:
+            if total + len(line) > _MAX_TOTAL:
                 break
-            total += len(snippet)
-        lines.append(f"- {snippet}")
+            total += len(line)
+        lines.append(line)
+        # The SNIPPET (not the label) is what quote-back scores later.
         injected[doc_id] = snippet
     if not lines:
         return "", {}

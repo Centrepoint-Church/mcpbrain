@@ -485,6 +485,15 @@ def _seeded(tmp_path, monkeypatch):
     monkeypatch.setenv("MCPBRAIN_HOME", str(tmp_path))
     store, daemon = _daemon(tmp_path)
     store.upsert_chunk("d-1", "the annual budget review", "h1", {"source_type": "gmail"})
+    # A two-message Gmail thread for the scoped brain_read agreement cases.
+    for mid, date, body in (
+            ("m1", "Mon, 2 Mar 2026 09:00:00 +0800", "Could we move the hall booking?"),
+            ("m2", "Tue, 3 Mar 2026 10:00:00 +0800", "Yes, Thursday works for Northgate.")):
+        store.upsert_chunk(f"gmail-{mid}-body-0", body, f"h-{mid}", {
+            "source_type": "gmail", "message_id": mid, "thread_id": "t-1",
+            "subject": "Hall booking", "sender": "Dana Okafor <dana@example.org>",
+            "date": date, "content_type": "email_body", "chunk_index": 0,
+            "chunk_total": 1})
     store.upsert_entity("sam", "Sam Taylor", "person")
     store.add_unified_action(text="book Hall B", owner="Sam Taylor", status="open")
     store.record_finding("memory_promotion", "ref-1", summary="a durable preference",
@@ -865,6 +874,9 @@ def _both_paths_env(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name,arguments", [
     ("brain_read", {"doc_id": "d-1"}),
+    ("brain_read", {"doc_id": "gmail-m2-body-0", "scope": "thread"}),
+    ("brain_read", {"doc_id": "gmail-m1-body-0", "scope": "document",
+                    "max_chars": 1000, "offset": 5}),
     ("brain_context", {"entity": "Sam Taylor"}),
     ("brain_context", {"mode": "communities"}),
     ("brain_actions", {"owner": "Sam Taylor"}),
@@ -1054,7 +1066,8 @@ def test_the_stuck_and_absent_diagnoses_differ_at_the_mcp_boundary(tmp_path, mon
 # what forces a NEW argument to be classified here (and _covers_every_declared_
 # argument below fails until it is).
 _FULL_ARGS = {
-    "brain_read": {"doc_id": "d-1"},
+    "brain_read": {"doc_id": "d-1", "scope": "document", "max_chars": 5000,
+                   "offset": 10},
     "brain_context": {"entity": "Sam Taylor", "mode": "communities",
                       "community_id": 7},
     "brain_actions": {"owner": "Sam Taylor", "status": "done"},

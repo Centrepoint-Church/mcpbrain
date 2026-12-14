@@ -35,6 +35,12 @@ import re
 from mcpbrain import config
 from mcpbrain.enrich_blocks import PUSH_BLOCKS as _PUSH_BLOCKS
 from mcpbrain.retrieval import annotate_action_freshness
+from mcpbrain.source_view import (
+    READ_MAX_CHARS_DEFAULT as _read_default,
+    READ_MAX_CHARS_MAX as _read_max,
+    READ_MAX_CHARS_MIN as _read_min,
+    SCOPES as _read_scopes,
+)
 from mcpbrain.tool_registry import ToolAnnotations, declare, tool
 
 _log = logging.getLogger("mcpbrain.tools")
@@ -118,7 +124,17 @@ def _queued_output_schema() -> dict:
 
 @tool(
     "brain_search",
-    description="Search your Gmail/Calendar/Drive index.",
+    description=(
+        "Search your Gmail/Calendar/Drive/notes index by meaning and keywords. "
+        "Each hit is ONE matching chunk (an excerpt), one hit per file or email "
+        "message, and carries `source`: what it is a piece of -- kind (email / "
+        "file / event / meeting / note / digest), title or subject, date, sender "
+        "or file name + Drive link, thread_id / file_id, and the thread's summary "
+        "when one exists. Treat a hit as a pointer: when the answer depends on the "
+        "whole conversation or document, call brain_read with the hit's doc_id and "
+        "scope='thread' (every message of the email thread, oldest first) or "
+        "scope='document' (the whole file / note / email message)."
+    ),
     input_schema={
         "type": "object",
         "properties": {
@@ -149,14 +165,40 @@ def make_brain_search(client):
 # advertised in (registration order == tools/list order).
 declare(
     "brain_read",
-    description="Fetch the full text + metadata of a chunk by doc_id.",
+    description=(
+        "Read a source by doc_id (from brain_search). scope='chunk' (default): the "
+        "one chunk + its metadata. scope='document': the whole Drive file, note, "
+        "calendar event or email message the chunk belongs to, in order (an email "
+        "attachment is its own document). scope='thread': the whole Gmail thread, "
+        "oldest message first, each with From/To/Date/Subject and attachment names "
+        "(an attachment's [doc_id] reads it with scope='document'). document/thread "
+        "reads are paged: up to max_chars (default 40000) from offset; the result "
+        "has total_chars and next_offset -- call again with offset=next_offset "
+        "until it is null."
+    ),
     input_schema={
         "type": "object",
-        "properties": {"doc_id": {"type": "string"}},
+        "properties": {
+            "doc_id": {"type": "string"},
+            "scope": {"type": "string", "enum": list(_read_scopes),
+                      "default": "chunk"},
+            "max_chars": {"type": "integer", "minimum": _read_min,
+                          "maximum": _read_max, "default": _read_default},
+            "offset": {"type": "integer", "minimum": 0, "default": 0},
+        },
         "required": ["doc_id"],
     },
-    annotations=_ro("Read a chunk"),
+    annotations=_ro("Read a chunk, document or thread"),
 )
+
+
+def brain_read_kwargs(arguments: dict) -> dict:
+    """The optional brain_read arguments to forward to Store.read_doc, shared
+    by BOTH dispatch sites (mcp_server.on_call_tool and the daemon's routed
+    handler) so the two cannot drift. Only arguments actually supplied are
+    forwarded: a plain {doc_id} read stays a bare read_doc(doc_id) call."""
+    return {k: arguments[k] for k in ("scope", "max_chars", "offset")
+            if k in arguments}
 
 
 @tool(
