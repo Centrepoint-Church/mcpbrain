@@ -982,12 +982,17 @@ class Store:
     #   closes every idle one before the swap; a reader whose file identity
     #   (dev, inode) no longer matches the path is discarded on checkout, for
     #   any replacement that bypassed the gate.
-    # - mmap: the whole file is mapped (address space only; pages become
-    #   resident as KNN touches them and stay clean, file-backed and
-    #   reclaimable), so a vector scan reads the page cache in place instead
-    #   of copying it through SQLite's private cache.
+    # - Size: at most _READ_POOL_MAX idle connections are kept; a burst of
+    #   concurrent recalls opens extra ones that close on return. Each has
+    #   the default cache_size (16 MiB) and mmap_size (64 MiB).
+    # - mmap is NOT widened to the whole file. That was measured (2026-12-14,
+    #   copy of the live store): sequential recall median 1.16 -> 0.64 s, but
+    #   each connection maps the file separately and process RSS counts every
+    #   mapping's resident pages, so 4 concurrent readers reported ~5 GB RSS
+    #   for page cache that is physically shared. RSS is what the fleet and
+    #   release gates watch.
     _READ_POOL_MAX = 4
-    _READ_POOL_MMAP_BYTES = 1 << 34    # 16 GiB: more than any store; SQLite clamps to its max
+    _READ_POOL_MMAP_BYTES = _DEFAULT_MMAP_BYTES
 
     def _reader_pool(self):
         pool = getattr(self, "_rpool", None)
