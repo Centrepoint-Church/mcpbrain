@@ -228,6 +228,21 @@ def model_weights_cached() -> bool:
     return d.is_dir() and any(d.rglob("*.onnx"))
 
 
+# Passages per ONNX Run. fastembed defaults to 256, and one Run's activations
+# grow with batch x seq_len^2 (attention), so a single 256-passage call of
+# window-sized text (a reflowed document, a consolidation pass) peaked at
+# ~4 GB. ONNX Runtime's CPU arena keeps its high-water mark for the life of the
+# process, so that one call left the daemon at ~3 GB physical footprint
+# forever (measured 2026-12-14: 2.98 GB, peak 4.0 GB, 9 days up). Measured on
+# the installed 0.7.152 stack, footprint after 3 x 256 window-sized passages
+# (model alone ~190 MB): batch 256 -> 4124 MB, 32 -> 639 MB, 16 -> 391 MB.
+# Throughput is the same (64 passages: 7.9 s at batch 16 and at 64).
+# Keep the arena ON: switching it off left 2.6 GB (batch 256) / 985 MB
+# (batch 32) in macOS malloc and ran slower. Callers may pass any number of
+# texts; this caps what one Run sees.
+PASSAGE_BATCH = 16
+
+
 class _LocalEmbedder:
     def __init__(self, model_name: str, dim: int, query_prefix: str):
         import os as _os
@@ -275,6 +290,9 @@ class _LocalEmbedder:
         # effect on behaviour since embed_passages/embed_query never read it.
 
     def embed_passages(self, texts: list[str]) -> list[list[float]]:
+        # batch_size bounds the ONNX working set (see PASSAGE_BATCH); callers
+        # may hand over any number of texts in one call.
+        #
         # ONNX Runtime sessions support concurrent Run() calls from multiple
         # threads on one session (this is the documented, supported usage for
         # serving), and fastembed's own per-call state (the batch/tokenize
@@ -283,7 +301,8 @@ class _LocalEmbedder:
         # re-serialise embed_query behind a bulk embed_passages batch, putting
         # recall behind ingest — the exact regression this class exists to
         # avoid. See tests/test_embed_locking.py.
-        return [list(map(float, v)) for v in self._model.embed(list(texts))]
+        return [list(map(float, v))
+                for v in self._model.embed(list(texts), batch_size=PASSAGE_BATCH)]
 
     def embed_query(self, text: str) -> list[float]:
         return list(map(float, next(self._model.query_embed([self._qp + text]))))

@@ -276,7 +276,7 @@ def test_embedder_model_access_is_not_serialised():
     active = [0]
 
     class _Model:
-        def embed(self, texts):
+        def embed(self, texts, batch_size=256):
             with inside:
                 active[0] += 1
                 overlapped = active[0] > 1

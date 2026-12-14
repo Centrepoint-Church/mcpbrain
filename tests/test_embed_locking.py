@@ -12,7 +12,7 @@ def test_embed_query_is_not_blocked_by_a_long_passage_batch():
     emb._lock = threading.Lock()
 
     class _Model:
-        def embed(self, texts):
+        def embed(self, texts, batch_size=256):
             time.sleep(0.5)                      # a bulk batch
             return [[0.0] * 4 for _ in texts]
 
