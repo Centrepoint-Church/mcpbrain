@@ -18,15 +18,13 @@ The app data folder is `$home`.
 autonomously this week before you tidy anything:
 
 ```bash
-python3 -c "
-from mcpbrain import config, records_cadences
-records_cadences.prepend_digest_to_hot(config.records_dir('$home'))
-" 2>/dev/null || true
+mcpbrain records-digest
 ```
 
 This prepends a `## Weekly brain digest` block to `state/hot.md` listing every
 `core:` / `voice:` / `consolidate:` / `gardener:` commit from the past 7 days with
 `git revert <hash>` hints. It is a no-op when there are no autonomous commits.
+If the command fails, mention its error in your final note and carry on with hygiene.
 
 ---
 

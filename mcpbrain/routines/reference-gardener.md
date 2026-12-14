@@ -15,13 +15,12 @@ home=$(mcpbrain home)
 records="$home/records"
 today=$(date +%Y-%m-%d)
 proposals_file="$records/reference/_proposals/$today.md"
-mode=$(python3 -c "
-from mcpbrain import config
-print(config.auto_change_mode('$home', 'reference'))
-" 2>/dev/null || echo off)
+mode=$(mcpbrain auto-change-mode reference) || mode=unreadable
 ```
 
 If `mode = off`, stop here: log a `brain_note` "Reference-gardener skipped: automatic reference changes are off." and make no changes.
+
+If `mode = unreadable` (the `mcpbrain` command failed), stop here: log a `brain_note` "Reference-gardener skipped: `mcpbrain auto-change-mode reference` failed" with its error output, and make no changes. Do not fall back to reading config another way.
 
 ## Step 1 — Gather evidence
 

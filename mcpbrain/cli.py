@@ -24,13 +24,24 @@ def _home_main():
     from mcpbrain.config import app_dir
     print(str(app_dir()))
 
+def _auto_change_mode_main(argv):
+    """Print config.auto_change_mode for one kind. The scheduled routines read
+    their mode through this, not `python3 -c "from mcpbrain import ..."`: the
+    package lives in uv's tool venv, which the system python3 cannot import,
+    so that form failed on every install and fell back to "off"."""
+    ap = argparse.ArgumentParser(prog="mcpbrain auto-change-mode")
+    ap.add_argument("kind")
+    ns = ap.parse_args(argv)
+    from mcpbrain.config import app_dir, auto_change_mode
+    print(auto_change_mode(str(app_dir()), ns.kind))
+
 def main(argv=None):
     _ensure_utf8_stdio()
     argv = list(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(prog="mcpbrain")
     sub = p.add_subparsers(dest="cmd", required=True)
     for name in ("daemon","mcp-server","auth","setup","connect","update","tray","home",
-                 "records-prune","records-health",
+                 "records-prune","records-health","records-digest","auto-change-mode",
                  "session-start","session-end","pre-compact","user-prompt-submit",
                  "monitor","restore","fleet-report","doctor","enrich-eval","bootstrap",
                  "tenant", "backup", "clean-ingestion"):
@@ -48,6 +59,8 @@ def main(argv=None):
         "home": _home_main,
         "records-prune": lambda: _records_cadence_main(["records-prune", *rest]),
         "records-health": lambda: _records_cadence_main(["records-health", *rest]),
+        "records-digest": lambda: _records_cadence_main(["records-digest", *rest]),
+        "auto-change-mode": lambda: _auto_change_mode_main(rest),
         "session-start": lambda: __import__("mcpbrain.session_hooks", fromlist=["session_start_main"]).session_start_main(rest),
         "session-end": lambda: __import__("mcpbrain.session_hooks", fromlist=["session_end_main"]).session_end_main(rest),
         "pre-compact": lambda: __import__("mcpbrain.session_hooks", fromlist=["pre_compact_main"]).pre_compact_main(rest),

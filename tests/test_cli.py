@@ -45,3 +45,31 @@ def test_home_subcommand(capsys):
     with mock.patch.object(_cfg, "app_dir", return_value="/fake/home"):
         _cli.main(["home"])
     assert "/fake/home" in capsys.readouterr().out
+
+
+def test_dispatch_records_digest(monkeypatch):
+    seen = {}
+    monkeypatch.setattr("mcpbrain.records_cadences.main",
+                        lambda argv: seen.setdefault("argv", argv))
+    cli.main(["records-digest", "--days", "7"])
+    assert seen["argv"][:3] == ["records-digest", "--days", "7"]
+
+
+def test_auto_change_mode_prints_the_configured_mode(tmp_path, monkeypatch, capsys):
+    import json
+    monkeypatch.setattr("mcpbrain.config.app_dir", lambda: tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"auto_changes": {"reference": "ask"}}))
+    cli.main(["auto-change-mode", "reference"])
+    assert capsys.readouterr().out.strip() == "ask"
+
+
+def test_no_routine_imports_mcpbrain_through_system_python():
+    """Routines run in a scheduled session's shell, where `python3` is the
+    system interpreter: mcpbrain lives in uv's tool venv, so `python3 -c "from
+    mcpbrain import ..."` fails on every install (the reference-gardener fell
+    back to "off" every week). Routines go through the `mcpbrain` CLI."""
+    from pathlib import Path
+    import mcpbrain
+    for f in (Path(mcpbrain.__file__).parent / "routines").glob("*.md"):
+        text = f.read_text()
+        assert "from mcpbrain" not in text and "import mcpbrain" not in text, f.name
