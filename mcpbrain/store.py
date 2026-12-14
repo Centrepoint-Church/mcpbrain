@@ -4740,6 +4740,40 @@ class Store:
                         "email_count": r["email_count"] or 0}
         return out
 
+    def doc_summaries(self, keys) -> dict[str, dict]:
+        """Batched per-document enrichment summaries for Drive files and notes,
+        keyed by the document's own id (Drive file_id / note_id). One pooled
+        connection, one IN query per 500 ids. {key: {summary,
+        contextual_summary, content_type}}; keys with no row are absent.
+
+        The row is the one graph_write.apply already writes for every non-thread
+        extraction: thread_enrich._chunk_key makes a file's (or note's) id its
+        lead `message_id`, so apply's upsert_email_context lands the file-level
+        summary / contextual_summary / content_type in email_context under that
+        id. No second copy is kept (the old doc_context table was removed as
+        dead schema and stays unwritten on legacy stores).
+
+        Meetings are refused here, not only by the caller: an `anarlog-` key
+        never returns a summary (meeting output is never routed anywhere new).
+        """
+        ks = [k for k in dict.fromkeys(keys)
+              if k and not str(k).startswith("anarlog-")]
+        out: dict[str, dict] = {}
+        if not ks:
+            return out
+        with self._read() as db:
+            for batch in _chunked(ks, 500):
+                qs = ",".join("?" * len(batch))
+                for r in db.execute(
+                        "SELECT message_id, summary, contextual_summary, content_type "
+                        f"FROM email_context WHERE message_id IN ({qs})",
+                        batch).fetchall():
+                    out[r["message_id"]] = {
+                        "summary": r["summary"] or "",
+                        "contextual_summary": r["contextual_summary"] or "",
+                        "content_type": r["content_type"] or ""}
+        return out
+
     def read_doc(self, doc_id: str, *, scope: str = "chunk",
                  max_chars: int | None = None, offset: int = 0) -> dict | None:
         """brain_read. scope="chunk" (the default) is the single-chunk read

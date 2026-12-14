@@ -705,7 +705,13 @@ for text that was in the store.
 - **Full context** (`fded1e7a`). Hits carry a `source` block (kind, title, date, from/file,
   thread/file id, link, thread summary). `brain_read(scope=document|thread, max_chars, offset)`
   returns a whole file or Gmail thread, paged. Ranking/collapse unchanged (Gmail still per
-  message). `doc_context` is never written, so files have no summary yet.
+  message). File and note hits (and their scope=document reads) carry the document's own
+  enrichment summary via `Store.doc_summaries`: apply already writes it, for every
+  enriched Drive file and note, into `email_context` under the file_id / note_id
+  (`_chunk_key` makes that the lead message id), so no `doc_context` table and no
+  backfill: 10,431 of 14,508 Drive files on the live store (every enriched one; the rest are
+  cold-only) get a summary at once, 5,111 the longer `contextual_summary`. Meetings
+  never get one.
 - Also: gardener routines read config via `mcpbrain auto-change-mode` / `records-digest`
   (`b481215a`; system python3 cannot import the uv-installed package, so the reference-gardener
   skipped every week); brain_enrich_push rejects thread_ids not in the unit (`e524fa62`).

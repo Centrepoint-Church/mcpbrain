@@ -6,9 +6,13 @@ make it usable as a pointer to the real source:
 * `describe` / `attach_sources` -- a compact identity block per hit ("source"):
   kind (email / file / event / meeting / note / digest), title or subject,
   ISO date, sender or file name + Drive link, the thread / file id, and the
-  thread's enrichment summary (thread_context) when there is one. Built from
-  the metadata the ranker already fetched; the summaries are ONE batched pooled
-  query per hit list. Ranking is untouched: this runs after hybrid_search has cut the list.
+  enrichment summary when there is one: the thread's (thread_context) for an
+  email / digest / calendar event, the document's own (email_context, keyed
+  by the file_id / note_id apply writes as the lead message id) for a Drive
+  file or a note. Built from the metadata the ranker already fetched; each
+  summary family is ONE batched pooled query per hit list. Ranking is
+  untouched: this runs after hybrid_search has cut the list. Meetings never
+  get a summary (anarlog output is not routed anywhere new).
 
 * `read_scoped` -- brain_read scope="document" (every chunk of the file, note,
   event or email message, in order, with chunk-overlap removed) and
@@ -124,6 +128,7 @@ def describe(doc_id: str, metadata) -> dict:
     elif kind == "note":
         src["title"] = _clip(meta.get("title"), TITLE_MAX)
         src["date"] = iso_date(meta.get("captured_at"))
+        src["note_id"] = meta.get("note_id") or ""
     elif kind == "digest":
         src["title"] = _clip(meta.get("subject"), TITLE_MAX)
         src["date"] = iso_date(meta.get("date_iso") or meta.get("date"))
@@ -135,10 +140,24 @@ def describe(doc_id: str, metadata) -> dict:
 
 
 def _summary_key(src: dict) -> str:
+    """thread_context key: the Gmail thread, or the `cal-` event."""
+    if src.get("kind") in ("file", "note", "meeting"):
+        return ""
     if src.get("thread_id"):
         return src["thread_id"]
     if src.get("kind") == "event" and src.get("event_id"):
         return f"cal-{src['event_id']}"
+    return ""
+
+
+def _doc_key(src: dict) -> str:
+    """email_context key for a non-thread document: the Drive file_id or the
+    note_id (thread_enrich._chunk_key's lead message id for that document).
+    Never a meeting."""
+    if src.get("kind") == "file":
+        return src.get("file_id") or ""
+    if src.get("kind") == "note":
+        return src.get("note_id") or ""
     return ""
 
 
@@ -148,24 +167,39 @@ def _pick_summary(row: dict | None) -> str:
     return _clip(row.get("contextual_summary") or row.get("summary"), SUMMARY_MAX)
 
 
+def _add_summaries(store, srcs) -> None:
+    """Set `summary` on each identity block in place: one thread_context query
+    and (only when a file / note is present) one email_context query. A
+    failing lookup leaves the blocks without a summary -- garnish, never a
+    reason to fail recall or a read."""
+    srcs = list(srcs)
+    tkeys = [_summary_key(s) for s in srcs]
+    dkeys = [_doc_key(s) for s in srcs]
+    threads: dict = {}
+    docs: dict = {}
+    try:
+        if any(tkeys):
+            threads = store.thread_summaries(tkeys)
+        if any(dkeys):
+            docs = store.doc_summaries(dkeys)
+    except Exception:  # noqa: BLE001 -- a summary is garnish
+        return
+    for src, tk, dk in zip(srcs, tkeys, dkeys):
+        summary = _pick_summary(docs.get(dk) if dk else threads.get(tk) if tk else None)
+        if summary:
+            src["summary"] = summary
+
+
 def sources_for(store, hits: list[dict]) -> dict[str, dict]:
     """{doc_id: identity block} for ranked hits that still carry `metadata`
-    (hybrid_search / route output). One batched summary lookup for the list."""
+    (hybrid_search / route output). Summaries are batched for the list."""
     out: dict[str, dict] = {}
     for h in hits:
         d = h.get("doc_id")
         if d and d not in out:
             out[d] = describe(d, h.get("metadata"))
-    if not out:
-        return out
-    try:
-        threads = store.thread_summaries([_summary_key(s) for s in out.values()])
-    except Exception:  # noqa: BLE001 -- a summary is garnish; never fail recall
-        return out
-    for src in out.values():
-        summary = _pick_summary(threads.get(_summary_key(src)))
-        if summary:
-            src["summary"] = summary
+    if out:
+        _add_summaries(store, out.values())
     return out
 
 
@@ -389,6 +423,7 @@ def read_scoped(store, doc_id: str, scope: str, *, max_chars: int | None = None,
     else:
         full, n = _document(store, real_id, meta, anchor)
         out["parts"] = n
+        _add_summaries(store, [src])   # enrichment output, never mixed into text
 
     mc = READ_MAX_CHARS_DEFAULT if max_chars is None else int(max_chars)
     mc = max(READ_MAX_CHARS_MIN, min(mc, READ_MAX_CHARS_MAX))

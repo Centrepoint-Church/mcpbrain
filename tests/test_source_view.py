@@ -275,3 +275,86 @@ def test_prompt_recall_labels_hits_and_stays_bounded():
     assert long not in block                      # summary is never injected
     assert all(v == ("word " * 400).strip()[:prompt_recall._SNIPPET].strip()
                for v in injected.values())        # quote-back scores the snippet
+
+
+# --- per-document summaries (Drive files, notes) ----------------------------
+
+def _apply_drive(store, tmp_path, monkeypatch, fid="F7"):
+    """Seed a Drive file and run the REAL graph_write.apply on its extraction,
+    keyed the way thread_enrich._chunk_key keys a file (thread_id and lead
+    message_id are the file_id)."""
+    from mcpbrain import graph_write
+    monkeypatch.setenv("MCPBRAIN_HOME", str(tmp_path))
+    for i in range(2):
+        store.upsert_chunk(f"gdrive-{fid}-{i}", f"Roster section {i}", f"h-{fid}-{i}", {
+            "source_type": "gdrive", "file_id": fid, "file_name": "Roster.xlsx",
+            "modified": "2026-02-01T10:00:00Z", "chunk_index": i, "chunk_total": 2})
+    extraction = {
+        "thread_id": fid, "org": "unknown", "content_type": "fyi",
+        "summary": "Volunteer roster.",
+        "contextual_summary": "A volunteer roster for Northgate Trust events.",
+        "messages": [{"message_id": fid, "sender": "", "date": "2026-02-01"}],
+        "entities": [], "relations": [], "actions": [], "topics": []}
+    graph_write.apply(store, extraction, doc_ids=[f"gdrive-{fid}-0", f"gdrive-{fid}-1"],
+                      home=tmp_path)
+
+
+def _hits(store, ids):
+    got = store.get_chunks(ids)
+    return [{**got[d], "doc_id": d} for d in ids]
+
+
+def test_apply_writes_a_drive_file_summary(store, tmp_path, monkeypatch):
+    _apply_drive(store, tmp_path, monkeypatch)
+    got = store.doc_summaries(["F7", "missing", ""])
+    assert set(got) == {"F7"}
+    assert got["F7"]["contextual_summary"].startswith("A volunteer roster")
+    assert got["F7"]["summary"] == "Volunteer roster."
+    assert got["F7"]["content_type"] == "fyi"
+
+
+def test_drive_hit_and_document_read_carry_the_file_summary(store, tmp_path, monkeypatch):
+    from mcpbrain.source_view import sources_for
+    _apply_drive(store, tmp_path, monkeypatch)
+    _seed_thread(store)
+    hits = _hits(store, ["gdrive-F7-1", "gmail-m2-body-0"])
+    calls = []
+    real = store.doc_summaries
+    monkeypatch.setattr(store, "doc_summaries",
+                        lambda *a, **k: calls.append(a) or real(*a, **k))
+    srcs = sources_for(store, hits)
+    assert srcs["gdrive-F7-1"]["summary"] == "A volunteer roster for Northgate Trust events."
+    assert srcs["gmail-m2-body-0"]["summary"] == "Hall booking moved to Thursday."
+    assert len(calls) == 1                     # batched per hit list
+    out = store.read_doc("gdrive-F7-0", scope="document")
+    assert out["source"]["summary"] == "A volunteer roster for Northgate Trust events."
+    assert "volunteer roster" not in out["text"]   # never mixed into the text
+
+
+def test_file_summary_falls_back_to_headline_and_file_without_row_has_none(store):
+    from mcpbrain.source_view import sources_for
+    store.upsert_email_context("F8", summary="Budget headline.", contextual_summary="")
+    for fid in ("F8", "F9x"):
+        store.upsert_chunk(f"gdrive-{fid}-0", "x", f"h-{fid}", {
+            "source_type": "gdrive", "file_id": fid, "file_name": "B.xlsx",
+            "chunk_index": 0})
+    srcs = sources_for(store, _hits(store, ["gdrive-F8-0", "gdrive-F9x-0"]))
+    assert srcs["gdrive-F8-0"]["summary"] == "Budget headline."
+    assert "summary" not in srcs["gdrive-F9x-0"]
+
+
+def test_note_carries_its_summary_and_a_meeting_never_does(store):
+    from mcpbrain.source_view import sources_for
+    store.upsert_chunk("note-n1", "Idea text", "h-n1", {"title": "Idea", "note_id": "note-n1"})
+    store.upsert_email_context("note-n1", summary="An idea about the hall.")
+    store.upsert_chunk("anarlog-s1-summary-0", "MEETING SUMMARY", "h-ms", {
+        "source_type": "anarlog", "session_id": "s1", "thread_id": "anarlog-s1",
+        "meeting_title": "Hall planning", "chunk_index": 0})
+    store.upsert_email_context("anarlog-s1", summary="MEETING ENRICHMENT")
+    store.upsert_thread_context("anarlog-s1", summary="MEETING ENRICHMENT")
+    srcs = sources_for(store, _hits(store, ["note-n1", "anarlog-s1-summary-0"]))
+    assert srcs["note-n1"]["summary"] == "An idea about the hall."
+    assert "summary" not in srcs["anarlog-s1-summary-0"]
+    assert store.doc_summaries(["anarlog-s1"]) == {}
+    out = store.read_doc("anarlog-s1-summary-0", scope="document")
+    assert "summary" not in out["source"]
