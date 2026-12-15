@@ -174,10 +174,11 @@ their docstring: read it before changing them.
 
 ## Current state
 
-- **Released: 0.7.152** (2026-11-24) — source `61f402dd`, gh-pages `7dc3a7ea`,
-  plugin `c9f7b40`: fleet-report fix, quieter control API (0.7.151, same day:
-  the tray main-thread fix for macOS 27.2). Later commits on
-  `main` are not released. Every install sends an hourly beacon;
+- **Released: 0.7.153** (2026-12-15) — source `d205b723`, gh-pages `f23542c2`,
+  plugin `a239c17`: search no longer fails silently, recall under load (read pool,
+  vec compaction, in-memory KNN), bounded embed memory, FTS averages heal, Drive
+  streaming, one hit per document with a source block, brain_read scopes. Later
+  commits on `main` are not released. Every install sends an hourly beacon;
   `mcpbrain fleet-report` shows fleet versions. Retire the daemon one-shot
   migrations once every install reports >= 0.7.144.
 - **Open:** Windows hardware QA; the owner acceptance checklist for the console
