@@ -168,54 +168,52 @@ class VecMatrix:
         if k <= 0 or k > K_MAX or len(query_vec) != dim:
             return None
         snap = self._snap
-        if snap is None or snap.ident != self._store._file_ident():
-            self.drop()
+        if snap is None:
             self._kick()
             return None
         q = np.asarray(query_vec, dtype=np.float32)
         if not np.all(np.isfinite(q)):
             return None
         for _ in range(3):
-            snap = self._current(snap)
-            if snap is None:
-                return None
-            res = self._scan(snap, q, k)
-            if res is not None:
+            ok, res = self._scan(snap, q, k)
+            if ok:
                 return res
-            snap = self._snap       # the store moved mid-query: catch up, retry
+            snap = self._catch_up(snap, res)
             if snap is None:
                 return None
         return None
 
-    def _current(self, snap):
-        """`snap`, or a newer snapshot with the pending delta applied, or None
-        (fall back) when the delta is large or a full build is running."""
-        with self._store._read() as db:
-            state = _state(db)
+    def _catch_up(self, snap, state):
+        """A snapshot at the store's current state (`state`, read by the scan
+        that found `snap` behind), or None (fall back): a different file, a
+        structural change, a large delta, or a full build running."""
+        if state is None or snap.ident != state["ident"]:
+            self.drop()
+            self._kick()
+            return None
         why = _structural_change(snap, state)
         if why:
             log.info("vec matrix: %s; rebuilding", why)
             self.drop()
             self._kick()
             return None
-        if state["seq"] == snap.seq:
-            return snap
         if state["seq"] - snap.seq > INLINE_MAX_ENTRIES or self._full_running:
             self._kick()
             return None
         if not self._lock.acquire(timeout=0.5):
             return None
         try:
-            if self._snap is not snap and self._snap is not None:
-                snap = self._snap      # another caller already caught up
-                if snap.seq == state["seq"]:
-                    return snap
+            cur = self._snap
+            if cur is not None and cur is not snap and cur.seq >= state["seq"]:
+                return cur             # another caller already caught up
             self._refresh_locked(allow_full=False)
             return self._snap
         finally:
             self._lock.release()
 
     def _scan(self, snap: _Snapshot, q: np.ndarray, k: int):
+        """(True, hits) when `snap` is the store's current state, else
+        (False, state) with the state that was read (None: unreadable)."""
         qn = float(np.dot(q, q))
         d2 = snap.norm2 - 2.0 * (snap.vecs @ q)
         d2 += qn
@@ -227,32 +225,31 @@ class VecMatrix:
             ov += qn
             d2 = np.concatenate([d2, ov])
         kk = min(k, snap.live)
-        if kk <= 0:
-            return self._finish_empty(snap)
-        kth = float(np.partition(d2, kk - 1)[kk - 1])
-        # Bound on |approx d^2 - exact d^2| for both float32 computations
-        # (dot/norm accumulation error <= (dim+2)u * (|v|+|q|)^2 each, plus the
-        # sqrt/square round trip), doubled for the two sides of the cut and
-        # with a further 4x of slack. A few extra candidates cost nothing.
-        qnorm = qn ** 0.5
-        margin = 8.0 * (snap.dim + 8) * _U * (snap.max_norm + qnorm) ** 2
-        cand = np.flatnonzero(d2 <= kth + margin)
         rows = []
-        for i in cand.tolist():
-            if i < n_base:
-                rows.append((int(snap.rowids[i]), snap.vecs[i]))
-            else:
-                j = i - n_base
-                rows.append((int(snap.ov_rowids[j]), snap.ov_vecs[j]))
+        if kk > 0:
+            kth = float(np.partition(d2, kk - 1)[kk - 1])
+            # Bound on |approx d^2 - exact d^2| for both float32 computations
+            # (dot/norm accumulation error <= (dim+2)u * (|v|+|q|)^2 each, plus
+            # the sqrt/square round trip), doubled for the two sides of the
+            # cut, with ~2x slack on top. A few extra candidates cost nothing.
+            margin = 8.0 * (snap.dim + 8) * _U * (snap.max_norm + qn ** 0.5) ** 2
+            for i in np.flatnonzero(d2 <= kth + margin).tolist():
+                if i < n_base:
+                    rows.append((int(snap.rowids[i]), snap.vecs[i]))
+                else:
+                    j = i - n_base
+                    rows.append((int(snap.ov_rowids[j]), snap.ov_vecs[j]))
         qb = q.tobytes()
         with self._store._read() as db:
             db.execute("BEGIN")
             try:
                 # Inside a reader the restore gate cannot swap the file, so
                 # this identity is the file every read below comes from.
-                if (_seq(db) != snap.seq
-                        or self._store._file_ident() != snap.ident):
-                    return None
+                state = _state(db)
+                state["ident"] = self._store._file_ident()
+                if (state["seq"] != snap.seq or state["ident"] != snap.ident
+                        or state["root"] != snap.root or not state["triggers"]):
+                    return False, state
                 dists = []
                 for part in _chunks(rows, _BATCH):
                     sql = "SELECT " + ",".join(
@@ -271,7 +268,10 @@ class VecMatrix:
             finally:
                 db.execute("COMMIT")
         if len(where) != len(rows):
-            return None        # a candidate's vector is gone: state moved
+            # Same seq but a candidate has no vec0 row: the log missed a
+            # write. Never answer from that; rebuild.
+            log.warning("vec matrix: snapshot disagrees with vec0; rebuilding")
+            return False, None
         ranked = sorted(
             ((dists[i], where[r][0], -where[r][1], r) for i, (r, _v) in enumerate(rows)))
         out = []
@@ -279,13 +279,7 @@ class VecMatrix:
             doc_id = where[r][2]
             if doc_id is not None:      # vec_knn's JOIN drops vectors with no chunk
                 out.append((doc_id, dist))
-        return out
-
-    def _finish_empty(self, snap):
-        with self._store._read() as db:
-            ok = (_seq(db) == snap.seq
-                  and self._store._file_ident() == snap.ident)
-        return [] if ok else None
+        return True, out
 
     # ---- refresh / build ------------------------------------------------
 
@@ -363,6 +357,9 @@ class VecMatrix:
 
     def _build_locked(self) -> None:
         self._full_running = True
+        # Free the old matrix BEFORE reading the new one, so a rebuild never
+        # holds two (recalls use the SQLite scan for the few seconds it takes).
+        self._snap = None
         try:
             t0 = time.monotonic()
             snap = _build(self._store)

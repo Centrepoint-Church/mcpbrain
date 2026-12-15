@@ -294,6 +294,10 @@ def main() -> None:
                     help="Gold eval: measure the relevance-only RRF baseline instead of the "
                          "production three-axis path. Diagnostic only — this understates MRR "
                          "and is NOT what users experience; the default --gold path is production.")
+    ap.add_argument("--vec-matrix", action="store_true",
+                    help="Gold eval: answer vector KNN from the daemon's in-memory matrix "
+                         "(Store.enable_vec_matrix) instead of the vec0 scan. Results must be "
+                         "identical; needs a store whose init() created the vec change log.")
     args = ap.parse_args()
 
     if args.gold:
@@ -302,6 +306,9 @@ def main() -> None:
             print("Gold set eval: real store unavailable or empty — skipped")
             return
         store, emb = result
+        if args.vec_matrix:
+            store.enable_vec_matrix()
+            store._vmatrix.build_now()
         if args.relevance_only:
             m = gold_eval(store, emb, k=args.k)
             label = "relevance-only baseline — NOT production"
@@ -316,6 +323,8 @@ def main() -> None:
         else:
             print(f"Gold set ({label}): recall@{m['k']}={m['recall_at_k']:.3f}  MRR={m['mrr']:.3f}  "
                   f"(covered {m['covered']}/{m['total']} cases; {m['missing']} not yet in corpus)")
+            if args.vec_matrix:
+                print(f"  vec matrix: {store._vmatrix.stats}")
         return
 
     with tempfile.TemporaryDirectory() as td:
