@@ -724,6 +724,39 @@ for text that was in the store.
   `FTS_OR_MAX_DF` re-checked: caps 0.1/0.2/0.3/0.5 gave MRR 0.552/0.551/0.549/0.565; 0.5 is
   score-neutral (bm25 clamps the IDF of a word in half the rows) but its OR query is 3-5x
   slower, so 0.2 stays.
+- **In-memory vector KNN** (2026-12-15). `Store.vec_knn` in the daemon now scans a
+  float32 numpy matrix (`mcpbrain/vec_matrix.py`; fleet flag `vec_matrix_enabled`, default
+  ON) and returns exactly what the vec0 scan returns. The matrix only picks candidates
+  (approximate distances within a float32 error bound of the k-th). Their distances
+  come from sqlite-vec's `vec_distance_l2`, the same C function vec0 uses, so they are
+  bit-identical. Ties (duplicate vectors are common) follow vec0's order: chunk_id
+  ascending, then slot descending (its `min_idx` uses `<=`). Without that rule the
+  tie test fails. Vectors with no chunk row take a slot and are then dropped, as the
+  JOIN does. For freshness, triggers on vec0's own `vec_chunks_rowids` shadow table
+  append every vector insert, update and delete (from any process) to
+  `vec_chunks_changelog`. Each recall checks the log's seq in the same read transaction
+  that reads its candidates' distances, slots and doc_ids. Small deltas are applied
+  inline: a compaction move with the same vector is a no-op, and new vectors go to an
+  overlay that is rebuilt past 20k. Large deltas, a pruned gap, missing triggers or a
+  different file identity send recall to the SQLite scan while a background thread
+  catches up. A restore drops the matrix in `restoring_gate`. A rebuild frees the old
+  matrix first, so memory never doubles. `index_pending` prunes the log to its newest
+  200k rows and refreshes the matrix. Results on a compacted copy of the live store
+  (258k vectors):
+  - **Identity:** 30 gold + 500 synthetic + 100 random queries at k = 10/100/200 gave
+    1,890 of 1,890 identical results.
+  - **Gold:** 0.867 / 0.567 with and without the matrix (`run_eval.py --vec-matrix`), on a
+    copy whose FTS averages were not yet healed.
+  - **Build and memory:** build 0.4-4 s; daemon RSS about +0.40 GB.
+  - **KNN alone:** median 117 -> 9 ms.
+  - **Full recall path, 40 prompts x 2:** 1 caller median 0.178 -> 0.083 s (p90
+    0.28 -> 0.14, max 3.2 -> 0.34); 4 callers 0.51 -> 0.37 s (p90 0.80 -> 0.56). FTS is
+    now the larger part.
+
+  float16 was not adopted. It halves the matrix (189 MiB), but numpy has no half-precision
+  BLAS, so the scan is 2.4x slower (12.8 vs 5.4 ms). Accelerate's default threads beat
+  `VECLIB_MAXIMUM_THREADS=1` at 4 callers. Open: on Linux, OpenBLAS threads could
+  oversubscribe alongside onnxruntime; this was not measured.
 - **Daemon memory ~3 GB** (`9f835d66`, `dd607740`). Not a leak: onnxruntime's CPU arena grows
   to the largest batch and never shrinks, and fastembed defaulted to 256 passages per run.
   `embed.PASSAGE_BATCH = 16` (4.1 GB -> 0.39 GB, same speed), and a gate admits one

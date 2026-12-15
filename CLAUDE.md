@@ -122,6 +122,11 @@ mcpbrain ships to other users as a **Claude Code plugin + a pip-installable pack
   scope=document/thread. Gmail stays collapsed per message, not per thread.
 - The vec0 index is compacted by `index_pending`; recall reads through the Store's
   small read-only pool (keep it small and fixed: per-connection caches add up).
+- The daemon answers `vec_knn` from an in-memory float32 matrix (`vec_matrix`,
+  kill switch `vec_matrix_enabled`) that must return exactly vec0's result: exact
+  distances come from sqlite-vec's own `vec_distance_l2`, ties go by vec0's
+  (chunk_id, -slot) order, and freshness comes from the `vec_chunks_changelog` triggers.
+  Never approximate it; on any doubt it falls back to the SQLite scan.
 - An unknown age scores 0.0 recency. Enriched digests stay undated on purpose.
   Three-axis defaults: recency 0.05, importance 0.15, decay 0.0.
 - `brain_search` never expands; only prompt injection does (`retrieval_expand`).
