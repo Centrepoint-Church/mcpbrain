@@ -797,7 +797,7 @@ wheels = [
 
 [[package]]
 name = "mcpbrain"
-version = "0.7.152"
+version = "0.7.153"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
