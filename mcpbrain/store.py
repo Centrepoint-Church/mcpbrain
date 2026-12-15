@@ -995,10 +995,12 @@ class Store:
         # reading it forever, and its eventual close must not touch the
         # -wal/-shm the restored file shares by name.
         self._drop_readers()
+        self._drop_vec_matrix()
         try:
             yield
         finally:
             self._drop_readers()
+            self._drop_vec_matrix()
             with cv:
                 self._gate_closed = False
                 cv.notify_all()
@@ -1059,6 +1061,13 @@ class Store:
                 db.close()
             except sqlite3.Error:
                 pass
+
+    def _drop_vec_matrix(self) -> None:
+        """Forget the in-memory vector matrix (a restored file is a different
+        store: its change log is not this matrix's). Rebuilt on next use."""
+        vm = getattr(self, "_vmatrix", None)
+        if vm is not None:
+            vm.drop()
 
     def _file_ident(self):
         try:
@@ -1328,6 +1337,20 @@ class Store:
                 f"{_meta_extract('$.date_iso')}))")
             db.execute(f"""CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks
                 USING vec0(embedding float[{self.dim}])""")
+            # Change log for the daemon's in-memory vector scan
+            # (mcpbrain.vec_matrix): every vector insert / update / delete,
+            # from any writer in any process, appends its rowid here via
+            # triggers on vec0's own rowids shadow table (vec0 writes that
+            # table on every vector write). Pruned by prune_vec_changelog.
+            db.execute(f"""CREATE TABLE IF NOT EXISTS vec_chunks_changelog(
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                vrowid INTEGER NOT NULL){_S}""")
+            for _tname, _event, _ref in (("vec_chunks_changelog_ai", "INSERT", "NEW"),
+                                         ("vec_chunks_changelog_au", "UPDATE", "NEW"),
+                                         ("vec_chunks_changelog_ad", "DELETE", "OLD")):
+                db.execute(f"CREATE TRIGGER IF NOT EXISTS {_tname} AFTER {_event} "
+                           "ON vec_chunks_rowids BEGIN INSERT INTO "
+                           f"vec_chunks_changelog(vrowid) VALUES({_ref}.rowid); END")
             if fts5_supports_contentless():
                 # content='' drops FTS5's own duplicate copy of the indexed
                 # text -- 0.78 GB of the 2.62 GB live store. External content
@@ -4440,7 +4463,57 @@ class Store:
                 f"FROM chunks WHERE {_meta_extract('$.file_id')}=?", (file_id,)).fetchone()
         return bool(r["n"]) and not r["u"]
 
+    def enable_vec_matrix(self, enabled=None) -> None:
+        """Answer vec_knn from an in-memory float32 matrix (mcpbrain.vec_matrix)
+        instead of the vec0 scan, with identical results. The DAEMON calls this
+        once at startup; the MCP server and the CLI never do, so only the
+        daemon holds the matrix (~1.5 KiB per vector). `enabled` is a
+        zero-argument callable re-read every 30s (the kill switch,
+        config.vec_matrix_enabled). The matrix is built lazily, in the
+        background, on the first vec_knn."""
+        from mcpbrain.vec_matrix import VecMatrix
+        self._vmatrix = VecMatrix(self, enabled=enabled)
+
+    def refresh_vec_matrix(self) -> None:
+        """Apply pending vector writes to the in-memory matrix, if this Store
+        has one and it is built. The indexer calls this after writing vectors
+        so a recall rarely applies a delta itself."""
+        vm = getattr(self, "_vmatrix", None)
+        if vm is not None:
+            vm.refresh()
+
+    # Change-log rows kept by prune_vec_changelog: a matrix further behind
+    # than this rebuilds instead of applying the delta.
+    VEC_CHANGELOG_KEEP = 200_000
+
+    def prune_vec_changelog(self, keep: int | None = None) -> int:
+        """Delete all but the newest `keep` vec_chunks_changelog rows (never
+        all of them, so a reader can tell a pruned gap from no changes).
+        Returns how many were deleted."""
+        if self.read_only:
+            return 0
+        keep = self.VEC_CHANGELOG_KEEP if keep is None else max(1, int(keep))
+        with self._read() as db:       # skip the write lock when under budget
+            lo, hi = db.execute("SELECT min(seq), max(seq) "
+                                "FROM vec_chunks_changelog").fetchone()
+        if hi is None or hi - lo < keep:
+            return 0
+        with self._connect(write=True) as db:
+            top = db.execute("SELECT max(seq) FROM vec_chunks_changelog").fetchone()[0]
+            if top is None:
+                return 0
+            return db.execute("DELETE FROM vec_chunks_changelog WHERE seq <= ?",
+                              (top - keep,)).rowcount
+
     def vec_knn(self, query_vec: list[float], k: int) -> list[tuple[str, float]]:
+        vm = getattr(self, "_vmatrix", None)
+        if vm is not None:
+            hits = vm.knn(query_vec, k)
+            if hits is not None:
+                return hits
+        return self._vec_knn_sqlite(query_vec, k)
+
+    def _vec_knn_sqlite(self, query_vec: list[float], k: int) -> list[tuple[str, float]]:
         with self._read() as db:
             cur = db.execute(
                 "SELECT c.doc_id, v.distance FROM vec_chunks v "

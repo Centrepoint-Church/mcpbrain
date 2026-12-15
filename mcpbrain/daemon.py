@@ -6258,6 +6258,11 @@ def main(argv=None) -> None:
     dim = embedder_dim("bge-small")
     store = Store(config.store_path(), dim=dim)
     store.init()
+    # Recall's vector KNN from an in-memory matrix (identical results; built
+    # lazily on the first recall). Daemon only: the MCP server and CLI never
+    # hold it.
+    store.enable_vec_matrix(
+        enabled=lambda: config.vec_matrix_enabled(str(config.app_dir())))
     org_transient = _maybe_merge_org_config(str(config.app_dir()))
     enrich_mode = config.enrich_mode(str(config.app_dir()))
     backup_build = _backup_from_config(str(config.app_dir()))

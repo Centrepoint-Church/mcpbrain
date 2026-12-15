@@ -105,4 +105,13 @@ def index_pending(store, embedder, batch_size: int = 32, *, home: str | None = N
                 log.info("index_pending: compacted vec index, moved %d vectors", moved)
         except Exception:  # noqa: BLE001
             log.warning("compact_vec_index failed; vec compaction deferred", exc_info=True)
+    # The daemon's in-memory vector matrix (Store.enable_vec_matrix): bound the
+    # change log that feeds it and apply this cycle's vector writes now, so a
+    # recall rarely has to. The refresh is a no-op without a built matrix.
+    try:
+        store.prune_vec_changelog()
+        store.refresh_vec_matrix()
+    except Exception:  # noqa: BLE001
+        log.warning("vec matrix upkeep failed; recall falls back to the SQLite scan",
+                    exc_info=True)
     return done

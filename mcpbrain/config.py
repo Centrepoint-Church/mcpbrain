@@ -703,6 +703,21 @@ def retrieval_collapse_documents_enabled(home) -> bool:
     return bool(fleet_flag(home, "retrieval_collapse_documents", True))
 
 
+def vec_matrix_enabled(home) -> bool:
+    """Whether the daemon answers vector KNN (Store.vec_knn) from an in-memory
+    float32 matrix (mcpbrain.vec_matrix) instead of sqlite-vec's vec0 scan.
+    Fleet-flippable via org-config.json {"flags": {"vec_matrix_enabled":
+    false}}; a local False is the kill switch (re-read every 30s; turning it
+    off frees the matrix). Default ON.
+
+    Evidence that turned it on: see docs/HISTORY.md 2026-12-14 ("In-memory
+    vector KNN"). Results identical to the vec0 scan (same doc_ids, order and
+    distances) on the gold queries and 500 synthetic queries on a copy of the
+    live store, gold unchanged, KNN itself from ~0.1-0.4 s to milliseconds.
+    Cost: ~1.5 KiB of daemon RSS per vector (~0.39 GB at 256k)."""
+    return bool(fleet_flag(home, "vec_matrix_enabled", True))
+
+
 def tool_exec_in_daemon(home) -> bool:
     """Whether Store-touching MCP tools execute in the DAEMON rather than in the
     MCP server process.
