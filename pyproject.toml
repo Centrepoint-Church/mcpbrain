@@ -3,7 +3,11 @@ name = "mcpbrain"
 version = "0.7.152"
 requires-python = ">=3.12"
 dependencies = [
-  "sqlite-vec>=0.1.6",
+  "sqlite-vec>=0.1.6,<0.2",  # <0.2: mcpbrain/vec_matrix.py reads vec0's internal chunk
+                             # storage and tie order, checked against 0.1.9. A newer
+                             # layout falls back to the SQLite scan (no breakage), but
+                             # would silently lose the in-memory recall speed-up.
+                             # tests/test_sqlite_vec_pin.py guards the range.
   "mcp>=2.0,<3",   # 2.x low-level Server: handlers are on_* constructor kwargs
                    # returning full types.*Result models. `mcp` hard-pins
                    # mcp-types==<same version>, so they move in lockstep. The <3
