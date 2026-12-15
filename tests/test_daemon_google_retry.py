@@ -749,6 +749,9 @@ def test_main_seeds_the_backoffs_from_transient_startup_failures(home, monkeypat
         def init(self):
             pass
 
+        def enable_vec_matrix(self, **kw):
+            pass
+
     monkeypatch.setattr(embed_module, "get_embedder", lambda kind=None: FakeEmbedder())
     monkeypatch.setattr(store_module, "Store", FakeStore)
     org_exc, bk_exc = _transient(), _transient()

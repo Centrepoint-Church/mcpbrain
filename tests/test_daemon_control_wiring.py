@@ -28,6 +28,9 @@ class FakeStore:
     def init(self):
         pass
 
+    def enable_vec_matrix(self, **kw):
+        pass
+
 
 class FakeControlServer:
     """Records construction + start/stop ordering without binding a socket."""
