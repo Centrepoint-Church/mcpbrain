@@ -703,11 +703,27 @@ for text that was in the store.
   cached: the hook fires once per prompt and brain_search sends Claude's own query, so
   nothing showed identical concurrent queries. Vector KNN (~0.1 s serial) is the remaining
   cost; numpy over an in-memory matrix would add ~0.39 GB (float32) to the daemon.
-  **Found, not fixed:** FTS5 `contentless_delete=1` (SQLite 3.50.4) never decrements its
-  total row count on DELETE, and every rewrite is a DELETE + INSERT. The live index's
-  averages record says 1.59M rows for 256k chunks, so bm25's IDF and average length are
-  off (common words weigh too much). Rebuilding the FTS index would reset it; the ranking
-  change needs its own gold run.
+  Found alongside it: bm25's statistics were wrong (next bullet).
+- **FTS5 averages record** (2026-12-15). FTS5 keeps bm25's row count and token total in one
+  record (`fts_chunks_data` id=1). Before SQLite 3.54.0 a `contentless_delete=1` table never
+  decrements it on DELETE (UPDATE and REPLACE add to it too), so every chunk rewrite
+  (reindex_fts_batch, write_embedding, reflow, retention GC) left a phantom row. Fixed
+  upstream 2026-09-16 (check-in `b0d5cbda9c`, forum post `5e6f15753a`), released in 3.54.0;
+  the fleet's uv Python ships 3.50.4, and the fix does not repair a drifted record. The live
+  copy: 1,592,563 rows / avg length 262 for a true 256,439 / 206. `'rebuild'` is refused on a
+  contentless table and `'optimize'`/`'merge'` leave the record alone; `'delete-all'` empties
+  the index. `%_docsize` holds one row per document with its token count, so
+  `Store.recalibrate_fts_averages` recomputes the record from it and rewrites it in one
+  IMMEDIATE transaction (0.12 s at 256k chunks; bm25 then equals a freshly built index's).
+  The daemon's `fts_calibrate` pass (hourly, bulk lock, not during a restore) heals once
+  (meta marker `fts_averages_heal`, written in the same transaction) and then rewrites
+  whenever drift exceeds 1%. Gold on the healed copy: recall@10 0.867 -> 0.867, MRR 0.567 ->
+  0.551 (one case 1 -> 3, one 3 -> 2: within one rank step, 0.0167 at n=30). Shipped for
+  correctness: the old numbers were an accident of each install's rewrite history and
+  drifted further with every rewrite. FTS stage latency unchanged (median ~0.07 s both).
+  `FTS_OR_MAX_DF` re-checked: caps 0.1/0.2/0.3/0.5 gave MRR 0.552/0.551/0.549/0.565; 0.5 is
+  score-neutral (bm25 clamps the IDF of a word in half the rows) but its OR query is 3-5x
+  slower, so 0.2 stays.
 - **Daemon memory ~3 GB** (`9f835d66`, `dd607740`). Not a leak: onnxruntime's CPU arena grows
   to the largest batch and never shrinks, and fastembed defaulted to 256 passages per run.
   `embed.PASSAGE_BATCH = 16` (4.1 GB -> 0.39 GB, same speed), and a gate admits one

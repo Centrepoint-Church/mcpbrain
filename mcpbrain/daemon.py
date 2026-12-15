@@ -265,6 +265,13 @@ RESTORE_STARTUP_WAIT_S = 1800.0
 _RESTORE_HOLD_PASSES = frozenset({"auto_update", "verify", "log_cap", "ocr_setup",
                                   "mcp_heartbeat_sweep"})
 RESTORE_PENDING_MARKER = "restore_pending.json"
+# The FTS5 averages one-shot heal's meta key, and the drift (relative error of
+# the record's row count or token total) past which the hourly guard rewrites
+# it. Before SQLite 3.54 each chunk rewrite adds one phantom row, so 1% is
+# ~2.5k rewrites on a 256k-chunk store: the hourly guard catches a mass
+# rewrite (reindex, reflow) long before it moves bm25 materially.
+FTS_AVERAGES_HEAL_MARKER = "fts_averages_heal"
+FTS_AVERAGES_MAX_DRIFT = 0.01
 
 
 def _is_transient_google_error(exc) -> bool:
@@ -567,6 +574,16 @@ _CADENCE_PASSES: tuple[CadencePass, ...] = (
     # the embedder, so a cold model build never runs under the lock (I17 N3).
     CadencePass("ingestion_cleanup", "_ingestion_cleanup_interval_s",
                 "_last_ingestion_cleanup", "_run_ingestion_cleanup"),
+    # FTS5 averages record (bm25's N and average length): a one-shot heal
+    # (marker fts_averages_heal) then an hourly drift guard. Before SQLite
+    # 3.54 a contentless_delete table never decrements the record, so every
+    # chunk rewrite inflates it. Bulk lock: it writes the FTS index.
+    # needs_configured/backfill_clear=False: identity-agnostic, and a
+    # backfill is exactly when rewrites pile up.
+    CadencePass("fts_calibrate", "_fts_calibrate_interval_s",
+                "_last_fts_calibrate", "_run_fts_calibrate",
+                needs_configured=False, needs_backfill_clear=False,
+                needs_bulk_lock=True),
 )
 
 
@@ -1281,6 +1298,9 @@ class Daemon:
         # single meta read). Set ingestion_cleanup_interval_s: 0 to disable.
         self._ingestion_cleanup_interval_s: float | None = None
         self._last_ingestion_cleanup = None
+        # FTS5 averages heal + drift guard (hourly; see _run_fts_calibrate).
+        self._fts_calibrate_interval_s: float | None = None
+        self._last_fts_calibrate = None
         # Drain the legacy doc_id-keyed enrich_payloads table store.init()
         # renames aside. Hourly and hardcoded (not config-driven): this is a
         # one-time-ish drain, not a tunable maintenance policy, and it
@@ -2526,6 +2546,7 @@ class Daemon:
         self._ocr_setup_interval_s = cadences["ocr_setup_interval_s"]
         self._reflow_seed_interval_s = cadences["reflow_seed_interval_s"]
         self._ingestion_cleanup_interval_s = cadences["ingestion_cleanup_interval_s"]
+        self._fts_calibrate_interval_s = cadences["fts_calibrate_interval_s"]
 
     def apply_config(self, body: dict) -> None:
         """Persist config updates, then re-wire enrich + backup from disk.
@@ -4114,6 +4135,39 @@ class Daemon:
         if got.get("skipped"):
             out["owner_repair"] = got["skipped"]
         return out
+
+    def _run_fts_calibrate(self) -> dict | None:
+        """Keep FTS5's averages record (bm25's row count and average document
+        length) equal to the index it describes. See the comment above
+        Store.fts_averages_status for the SQLite defect behind it.
+
+        First run on an install (no `fts_averages_heal` meta marker): rewrite
+        the record exactly, and write the marker in the same transaction --
+        the one-shot heal of the drift every install has accumulated. Every
+        later run is the recurrence guard: rewrite only when the record is
+        off by more than FTS_AVERAGES_MAX_DRIFT. Each run is one short
+        transaction (0.15 s at 256k chunks), so an interrupted run rolls back
+        and the next tick simply repeats it. Skipped (still due) while a
+        restored snapshot is being swapped in. Never raises."""
+        if not self._is_due("_fts_calibrate_interval_s", "_last_fts_calibrate"):
+            return None
+        if self.is_restoring():
+            return None
+        now = self._clock()
+        try:
+            first = not self._store.get_meta(FTS_AVERAGES_HEAL_MARKER)
+            out = self._store.recalibrate_fts_averages(
+                min_drift=0.0 if first else FTS_AVERAGES_MAX_DRIFT,
+                marker=FTS_AVERAGES_HEAL_MARKER if first else None)
+        except Exception as exc:  # noqa: BLE001 — a cadence pass must never kill the cycle
+            log.warning("fts_calibrate failed (will retry next tick): %s", exc)
+            return {"fts_calibrate": False, "error": str(exc)}
+        if out["rewritten"]:
+            log.info("fts_calibrate: %s the averages record, %d -> %d rows (drift %.1f%%)",
+                     "healed" if first else "re-calibrated",
+                     out["stored_rows"], out["rows"], 100 * out["drift"])
+        self._last_fts_calibrate = now
+        return dict(out, heal=first)
 
     def _run_ingestion_cleanup(self) -> dict | None:
         """The one-shot ingestion clean-up (ruling I13). The embedder is built
@@ -6071,6 +6125,7 @@ _CADENCE_DEFAULTS: dict[str, float] = {
     "ocr_setup_interval_s":           86400.0,   # once-ever OCR binary install (marker-gated)
     "reflow_seed_interval_s":         3600.0,    # extraction-fidelity: hourly reflow queue top-up
     "ingestion_cleanup_interval_s":   3600.0,    # one-shot clean-up; hourly retry while deferred
+    "fts_calibrate_interval_s":       3600.0,    # FTS5 averages heal, then hourly drift guard
 }
 
 _CADENCE_KEYS = (
@@ -6102,6 +6157,7 @@ _CADENCE_KEYS = (
     "ocr_setup_interval_s",
     "reflow_seed_interval_s",
     "ingestion_cleanup_interval_s",
+    "fts_calibrate_interval_s",
 )
 
 
@@ -6246,6 +6302,7 @@ def main(argv=None) -> None:
     daemon._ocr_setup_interval_s = cadences["ocr_setup_interval_s"]
     daemon._reflow_seed_interval_s = cadences["reflow_seed_interval_s"]
     daemon._ingestion_cleanup_interval_s = cadences["ingestion_cleanup_interval_s"]
+    daemon._fts_calibrate_interval_s = cadences["fts_calibrate_interval_s"]
     # Task 7 tuning knobs: not constructor params either, wired the same way
     # as the cadences just above (see _tuning_from_config / Daemon.__init__).
     daemon._cycle_budget_s = tuning["cycle_budget_s"]

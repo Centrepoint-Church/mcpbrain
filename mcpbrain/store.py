@@ -71,6 +71,48 @@ def fts5_supports_contentless() -> bool:
     return parts >= (3, 43)
 
 
+def _fts5_varints(blob: bytes, n: int | None = None) -> list[int]:
+    """Decode up to `n` SQLite varints (FTS5's record encoding) from `blob`."""
+    out: list[int] = []
+    i, size = 0, len(blob)
+    while i < size and (n is None or len(out) < n):
+        v = 0
+        for j in range(9):
+            if i >= size:
+                raise ValueError("truncated varint")
+            c = blob[i]
+            i += 1
+            if j == 8:
+                v = (v << 8) | c
+                break
+            v = (v << 7) | (c & 0x7F)
+            if not c & 0x80:
+                break
+        out.append(v)
+    return out
+
+
+def _fts5_varint(v: int) -> bytes:
+    """Encode one non-negative int as a SQLite varint (inverse of _fts5_varints)."""
+    if v < 0:
+        raise ValueError("negative varint")
+    if v <= 0x7F:
+        return bytes([v])
+    if v >> 56:                       # 9-byte form: last byte carries 8 bits
+        out = [v & 0xFF]
+        v >>= 8
+        for _ in range(8):
+            out.append((v & 0x7F) | 0x80)
+            v >>= 7
+        return bytes(reversed(out))
+    out = []
+    while v:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out[0] &= 0x7F
+    return bytes(reversed(out))
+
+
 def strict_supported() -> bool:
     """STRICT tables land in SQLite 3.37. Same guard rationale as
     fts5_supports_contentless(): the version comes from whichever Python the
@@ -4108,6 +4150,99 @@ class Store:
                 n += 1
             return n
 
+    # --- FTS5 averages record (bm25's N and average document length) -------
+    #
+    # FTS5 keeps the row count and per-column token totals that bm25 uses for
+    # IDF and average document length in ONE record, fts_chunks_data id=1.
+    # Before SQLite 3.54.0 a contentless_delete=1 table never decrements it: a
+    # DELETE removes the row's tokens and its %_docsize row but leaves the
+    # count and totals as they were, so every chunk rewrite (DELETE + INSERT)
+    # adds a phantom row. Fixed upstream 2026-09-16 (check-in b0d5cbda9c,
+    # forum post 5e6f15753a, first released in 3.54.0), but the fleet's Python
+    # ships 3.50.x, and the fix does not repair a record that has already
+    # drifted. The live store measured 1,592,563 rows for 256,439 chunks (6.2x)
+    # and an average length of 262 tokens for a true 206.
+    #
+    # %_docsize holds exactly one row per indexed document, with its per-column
+    # token counts as the leading varints (contentless_delete appends the
+    # row's origin after them), so it is the ground truth the record can be
+    # rebuilt from. 'rebuild' cannot be used on a contentless table, and
+    # 'delete-all' would empty the index.
+
+    def fts_averages_status(self) -> dict | None:
+        """{"stored_rows", "stored_tokens", "rows", "tokens"}: the averages
+        record next to the truth counted from %_docsize, or None when there is
+        no record yet (an empty index). Read-only."""
+        with self._read() as db:
+            return self._fts_averages_measure(db)
+
+    @staticmethod
+    def _fts_averages_measure(db) -> dict | None:
+        row = db.execute("SELECT block FROM fts_chunks_data WHERE id=1").fetchone()
+        if row is None or not row[0]:
+            return None
+        stored = _fts5_varints(bytes(row[0]))
+        ncol = len(stored) - 1
+        if ncol < 1:
+            return None
+        rows = 0
+        totals = [0] * ncol
+        for (sz,) in db.execute("SELECT sz FROM fts_chunks_docsize"):
+            if not sz:
+                continue
+            rows += 1
+            for i, v in enumerate(_fts5_varints(bytes(sz), ncol)):
+                totals[i] += v
+        return {"stored_rows": stored[0], "stored_tokens": stored[1:],
+                "rows": rows, "tokens": totals}
+
+    @staticmethod
+    def fts_averages_drift(st: dict | None) -> float:
+        """Relative error of the stored record against the truth: the larger
+        of the row-count and token-total errors. 0.0 when they agree."""
+        if not st:
+            return 0.0
+        errs = [abs(st["stored_rows"] - st["rows"]) / max(st["rows"], 1)]
+        errs += [abs(s - t) / max(t, 1) for s, t in zip(st["stored_tokens"], st["tokens"])]
+        return max(errs)
+
+    def recalibrate_fts_averages(self, *, min_drift: float = 0.0,
+                                 marker: str | None = None) -> dict:
+        """Rewrite the FTS5 averages record from %_docsize when it is off by
+        more than `min_drift` (relative; 0.0 = any difference).
+
+        One IMMEDIATE transaction: the count and the write see the same index,
+        and an interruption rolls back to the old record, so it is safe to
+        stop and simply run again. The connection is fresh and performs no
+        FTS5 write before the UPDATE, so FTS5 holds no cached totals that
+        could overwrite it at commit; every later writer loads the corrected
+        record. `marker`, when given, is a meta key written in the SAME
+        transaction with the outcome, so the record and its marker can never
+        disagree. Measured on a copy of the live store (256k chunks): 0.15 s.
+
+        Returns {"rewritten": bool, "drift": float, "rows", "stored_rows"} (or
+        {"rewritten": False, "drift": 0.0, "rows": 0} with no record yet)."""
+        import datetime as _dt
+        with self._connect(write=True, bulk=True) as db:
+            st = self._fts_averages_measure(db)
+            if st is None:
+                out = {"rewritten": False, "drift": 0.0, "rows": 0, "stored_rows": 0}
+            else:
+                drift = self.fts_averages_drift(st)
+                rewrite = drift > min_drift
+                if rewrite:
+                    blob = _fts5_varint(st["rows"]) + b"".join(
+                        _fts5_varint(t) for t in st["tokens"])
+                    db.execute("UPDATE fts_chunks_data SET block=? WHERE id=1", (blob,))
+                out = {"rewritten": rewrite, "drift": round(drift, 4),
+                       "rows": st["rows"], "stored_rows": st["stored_rows"]}
+            if marker:
+                rec = dict(out, at=_dt.datetime.now(_dt.timezone.utc).isoformat(
+                    timespec="seconds"))
+                db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)",
+                           (marker, json.dumps(rec)))
+            return out
+
     def write_embedding(self, rowid: int, vector: list[float] | None, *, home=None) -> None:
         """Write a chunk's embedding and FTS row, stamping embedded=1.
 
@@ -4400,6 +4535,11 @@ class Store:
     # pruned words still count in the strict AND pass, which is unchanged.
     # A word in fewer than FTS_OR_PRUNE_MIN_ROWS chunks is always kept: it is
     # cheap to score, and in a small store every matching word is "common".
+    # Re-checked after the FTS5 averages record was corrected (6.2x -> true
+    # row count, see recalibrate_fts_averages), same copy and gold set: MRR at
+    # caps 0.1 / 0.2 / 0.3 / 0.5 = 0.552 / 0.551 / 0.549 / 0.565. 0.5 is
+    # score-neutral (FTS5 clamps the IDF of a word in half the rows to ~0) but
+    # its OR query is 3-5x slower (FTS median ~0.05 -> 0.24 s); 0.2 stays.
     FTS_OR_MAX_DF = 0.2
     FTS_OR_PRUNE_MIN_ROWS = 5000
     _FTS_DF_TTL_S = 3600.0         # document frequencies drift slowly

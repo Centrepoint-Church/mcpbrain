@@ -125,6 +125,10 @@ mcpbrain ships to other users as a **Claude Code plugin + a pip-installable pack
 - An unknown age scores 0.0 recency. Enriched digests stay undated on purpose.
   Three-axis defaults: recency 0.05, importance 0.15, decay 0.0.
 - `brain_search` never expands; only prompt injection does (`retrieval_expand`).
+- bm25's row count / average length come from FTS5's averages record, which SQLite < 3.54
+  never decrements on a contentless_delete DELETE. The daemon's `fts_calibrate` pass keeps it
+  equal to `%_docsize`; do not remove it while any install runs SQLite < 3.54, and never
+  "fix" drift with `'delete-all'` (it empties the index; `'rebuild'` is refused).
 - The cross-encoder reranker lost on this corpus and was removed.
 
 **Graph**
