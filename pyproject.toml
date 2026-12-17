@@ -1,6 +1,6 @@
 [project]
 name = "mcpbrain"
-version = "0.7.153"
+version = "0.7.154"
 requires-python = ">=3.12"
 dependencies = [
   "sqlite-vec>=0.1.6,<0.2",  # <0.2: mcpbrain/vec_matrix.py reads vec0's internal chunk

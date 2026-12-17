@@ -26,7 +26,11 @@ def test_every_onnx_run_sees_at_most_the_cap(monkeypatch):
     real = inner.onnx_embed
 
     def spy(documents, **kw):
-        seen.append(len(documents))
+        # fastembed < 0.10 passes the raw texts; 0.10 passes a pre-tokenised
+        # TokenBatch (no len(), one entry per text in `lengths`). The fleet
+        # resolves whichever is newest, so count both.
+        rows = documents.lengths if hasattr(documents, "lengths") else documents
+        seen.append(len(rows))
         return real(documents, **kw)
 
     monkeypatch.setattr(inner, "onnx_embed", spy)
