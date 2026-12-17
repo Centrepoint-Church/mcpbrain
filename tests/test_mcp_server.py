@@ -566,6 +566,7 @@ def test_enrich_push_forwards_review_block_answers(tmp_path):
     """A review verdict must reach enrich_inbox under its own key. It used to
     be dropped: push filtered **blocks against ANSWER_BLOCKS only, so the
     registered review drainers could never fire."""
+    _queue_unit(tmp_path, "u-review1")
     push = make_brain_enrich_push(str(tmp_path))
 
     out = asyncio.run(push(
@@ -583,6 +584,7 @@ def test_enrich_push_forwards_review_block_answers(tmp_path):
 def test_enrich_push_review_answer_satisfies_the_block_unit_guard(tmp_path):
     """extractions may be omitted for a block unit. A review answer counts as
     a block answer, so the derailed-subagent guard must not reject it."""
+    _queue_unit(tmp_path, "u-review2")
     push = make_brain_enrich_push(str(tmp_path))
 
     out = asyncio.run(push(
@@ -714,3 +716,14 @@ def test_finding_resolve_verdict_survives_redetection(tmp_path):
         severity="info",
     )
     assert s.open_findings("memory_promotion") == []
+
+
+def _queue_unit(home, *uids):
+    """Queue block units so brain_enrich_push accepts their answers (it refuses
+    a unit that is no longer queued)."""
+    import json as _j
+    d = home / "enrich_queue" / "units"
+    d.mkdir(parents=True, exist_ok=True)
+    for uid in uids:
+        (d / f"{uid}.json").write_text(_j.dumps(
+            {"unit_id": uid, "kind": "block", "block": "synthesis", "items": []}))

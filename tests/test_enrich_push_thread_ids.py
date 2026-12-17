@@ -40,8 +40,11 @@ def test_matching_id_is_written(tmp_path):
     assert (tmp_path / "enrich_inbox" / "u-1.json").exists()
 
 
-def test_no_unit_file_falls_through_to_the_drain_guard(tmp_path):
-    assert _push(tmp_path, TID + "-")["written"] is True
+def test_no_unit_file_is_refused_as_already_applied(tmp_path):
+    # The drain deletes a unit once applied, so a push with no unit file is a
+    # second push of finished work (see test_enrich_pool).
+    out = _push(tmp_path, TID + "-")
+    assert out["written"] is False and out["already_applied"] is True
 
 
 def test_block_units_are_not_checked(tmp_path):

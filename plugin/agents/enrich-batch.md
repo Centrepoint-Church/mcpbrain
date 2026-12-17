@@ -27,8 +27,11 @@ enriched nothing.
 1. Load the tools once:
    `ToolSearch("select:mcp__mcpbrain__brain_enrich_claim,mcp__mcpbrain__brain_enrich_push")`.
 2. **Drain loop — repeat up to 5 times:**
-   a. Call `brain_enrich_claim` (no arguments — the rules are already in this prompt,
-      so it omits them). If it returns `{"empty": true}`, the queue is drained — stop.
+   a. Call `brain_enrich_claim`. On your FIRST claim pass no arguments (the rules
+      are already in this prompt, so it omits them). Every claim result carries a
+      `drainer` token: pass it back as `drainer=<token>` on every later claim. If a
+      claim returns `{"empty": true}` (the queue is drained, or `cap_reached`: you
+      have taken your 5 units), stop.
    b. The result carries `context` plus the work. Follow the **Extraction rules** below
       EXACTLY:
       - `kind` `"thread"`: produce one extraction object per thread in `threads`.
@@ -48,10 +51,12 @@ enriched nothing.
         etc.); `extractions` may be omitted.
       Confirm the response is `{"written": true}`. If it is `{"written": false}`, fix
       exactly what its `error` names (a wrong `thread_id` error lists the unit's real
-      ids) and push the same unit again.
+      ids) and push the same unit again. If it says `already_applied`, the unit is
+      done: never push it again, go to (a). Push each unit exactly once otherwise.
    d. Loop back to (a).
 3. Stop after 5 successful units OR the first empty claim — whichever comes first. Do
-   not keep going past 5; the coordinator spawns another wave if the queue isn't empty.
+   not keep going past 5 (the server refuses a 6th claim for your token); the
+   coordinator spawns another wave if the queue isn't empty.
    Exiting with units still queued is fine and expected.
 
 Use the MCP tools only. Do not read the spool via shell, and do not read skill or

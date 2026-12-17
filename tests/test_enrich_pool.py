@@ -74,3 +74,58 @@ def test_claim_reclaims_a_stale_lease(tmp_path):
     os.utime(stale, (old, old))                      # lease older than TTL
     out = asyncio.run(mcp_server.make_brain_enrich_claim(str(tmp_path))())
     assert out["unit_id"] == "u-a"                   # stale lease reclaimed
+
+
+def test_claim_returns_a_drainer_token_and_caps_it(tmp_path):
+    for i in range(tools._DRAINER_CAP + 2):
+        _write_unit(tmp_path, f"u-{i}")
+    claim = mcp_server.make_brain_enrich_claim(str(tmp_path))
+    first = asyncio.run(claim())
+    token = first["drainer"]
+    assert token
+    for _ in range(tools._DRAINER_CAP - 1):
+        out = asyncio.run(claim(drainer=token))
+        assert out["unit_id"] and out["drainer"] == token
+    capped = asyncio.run(claim(drainer=token))
+    assert capped["empty"] is True and capped["cap_reached"] is True
+    # the cap leased nothing: the two remaining units are still claimable
+    assert _pending(tmp_path) == {"pending": 2}
+    # a new drainer (no token) is not capped by the first one's ledger
+    other = asyncio.run(claim())
+    assert other["unit_id"] and other["drainer"] != token
+
+
+def test_drainer_ledger_expires_with_the_lease(tmp_path):
+    for i in range(tools._DRAINER_CAP + 1):
+        _write_unit(tmp_path, f"u-{i}")
+    claim = mcp_server.make_brain_enrich_claim(str(tmp_path))
+    token = asyncio.run(claim())["drainer"]
+    ledger = tmp_path / "enrich_queue" / "drainers" / token
+    ledger.write_text(str(tools._DRAINER_CAP))
+    old = time.time() - tools._LEASE_TTL_S - 10
+    os.utime(ledger, (old, old))
+    assert asyncio.run(claim(drainer=token))["unit_id"]
+
+
+def test_claim_ignores_an_unsafe_drainer_token(tmp_path):
+    _write_unit(tmp_path, "u-a")
+    out = asyncio.run(mcp_server.make_brain_enrich_claim(str(tmp_path))(
+        drainer="../../etc"))
+    assert out["unit_id"] == "u-a" and out["drainer"] != "../../etc"
+    assert not (tmp_path / "etc").exists()
+
+
+def test_push_refuses_a_unit_that_is_no_longer_queued(tmp_path):
+    push = mcp_server.make_brain_enrich_push(str(tmp_path))
+    out = asyncio.run(push(unit_id="u-gone",
+                           extractions=[{"thread_id": "t1", "entities": []}]))
+    assert out["written"] is False and out["already_applied"] is True
+    assert not (tmp_path / "enrich_inbox" / "u-gone.json").exists()
+
+
+def test_push_before_drain_may_overwrite(tmp_path):
+    _write_unit(tmp_path, "u-a")
+    push = mcp_server.make_brain_enrich_push(str(tmp_path))
+    ex = [{"thread_id": "t1", "entities": []}]
+    assert asyncio.run(push(unit_id="u-a", extractions=ex))["written"] is True
+    assert asyncio.run(push(unit_id="u-a", extractions=ex))["written"] is True

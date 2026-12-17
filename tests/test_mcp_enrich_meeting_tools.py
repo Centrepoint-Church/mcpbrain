@@ -291,6 +291,7 @@ def test_push_allows_missing_extractions_for_block_units(tmp_path):
     # Block units (merge_review, synthesis, memory_distil, etc.) legitimately push
     # with no thread extractions — the answer is in the block-specific field.
     # These must NOT be rejected by the extractions guard.
+    _queue_unit(tmp_path, "u1", "u2", "u3")
     push = mcp_server.make_brain_enrich_push(str(tmp_path))
     r1 = asyncio.run(push(unit_id="u1", merge_answers=[{"pair_id": "a|b", "same": False, "canonical": ""}]))
     assert r1["written"] is True, f"block push with merge_answers should succeed, got {r1}"
@@ -304,6 +305,7 @@ def test_push_rejects_empty_extractions_without_block_answers(tmp_path):
     # extractions=[] with no block answers must be rejected for thread units — an empty
     # list would silently write an inbox file that drains the unit with zero extractions
     # applied, the same failure mode as the old coercion bug.
+    _queue_unit(tmp_path, "u1", "u2")
     push = mcp_server.make_brain_enrich_push(str(tmp_path))
     r = asyncio.run(push(unit_id="u1", extractions=[]))
     assert r["written"] is False, f"expected written=False for empty extractions, got {r}"
@@ -369,3 +371,14 @@ def test_claim_does_not_touch_the_attempt_counter(tmp_path, monkeypatch):
     none with any logged failure."""
     from mcpbrain import tools
     assert not hasattr(tools, "_bump_unit_attempts")
+
+
+def _queue_unit(home, *uids):
+    """Queue block units so brain_enrich_push accepts their answers (it refuses
+    a unit that is no longer queued)."""
+    import json as _j
+    d = home / "enrich_queue" / "units"
+    d.mkdir(parents=True, exist_ok=True)
+    for uid in uids:
+        (d / f"{uid}.json").write_text(_j.dumps(
+            {"unit_id": uid, "kind": "block", "block": "synthesis", "items": []}))

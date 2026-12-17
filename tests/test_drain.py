@@ -18,6 +18,7 @@ test_integration_spool.py.
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
@@ -1036,6 +1037,10 @@ def test_review_orphan_round_trip_resolves_the_finding(store, home):
     )
     finding_id = store.open_findings("lint:orphan_entity")[0]["id"]
 
+    units = Path(home) / "enrich_queue" / "units"
+    units.mkdir(parents=True, exist_ok=True)
+    (units / "u-e2e.json").write_text(json.dumps(
+        {"unit_id": "u-e2e", "kind": "block", "block": "review_orphan", "items": []}))
     push = make_brain_enrich_push(str(home))
     out = asyncio.run(push(
         unit_id="u-e2e",

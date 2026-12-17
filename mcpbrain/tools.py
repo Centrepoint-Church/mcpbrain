@@ -1363,6 +1363,54 @@ def _claims_dir(home):
     return Path(home) / "enrich_queue" / "claims"
 
 
+# One enrich-batch drainer takes at most this many units. The cap used to live
+# only in the drainer's prompt, and drainers overran it (2026-12 reports: some
+# claimed and pushed more than 5). brain_enrich_claim now enforces it per
+# drainer token: the first claim mints a token, later claims pass it back, and
+# the claim after the cap answers {"empty": true, "cap_reached": true}.
+_DRAINER_CAP = 5
+
+
+def _drainers_dir(home):
+    from pathlib import Path
+    return Path(home) / "enrich_queue" / "drainers"
+
+
+def _clean_drainer(token) -> str:
+    """A drainer token as a safe file name, or '' when unusable."""
+    import re
+    t = str(token or "").strip()
+    return t if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", t) else ""
+
+
+def _drainer_count(home, token: str, now: float) -> int:
+    """Units this drainer has claimed while its ledger is live (one lease TTL
+    since its last claim); 0 for an unknown or expired token."""
+    f = _drainers_dir(home) / token
+    try:
+        if now - f.stat().st_mtime >= _LEASE_TTL_S:
+            return 0
+        return int(f.read_text().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def _drainer_record(home, token: str, count: int, now: float) -> None:
+    """Write the drainer's claim count and prune ledgers past the lease TTL."""
+    d = _drainers_dir(home)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / token).write_text(str(count))
+        for f in d.iterdir():
+            try:
+                if now - f.stat().st_mtime >= _LEASE_TTL_S:
+                    f.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def _lease_is_live(claim_path, now: float) -> bool:
     """True iff claim_path exists and its lease has not expired."""
     try:
@@ -1687,6 +1735,17 @@ def make_brain_enrich_push(home: str):
                     "error": "extractions must be a non-empty list for thread units; "
                              "pass merge_answers/synthesis for block units"}
         extractions = extractions if extractions is not None else []
+        # The drain deletes a unit's file once it has applied the result, so a
+        # push for a unit that is no longer queued is a second push of work
+        # already done (2026-12: drainers pushed the same unit twice). Writing
+        # it would re-apply the same result next cycle. Refuse it, saying the
+        # work is done, so the drainer moves on instead of retrying. A re-push
+        # BEFORE the drain (to fix a refused push) still overwrites, as before.
+        if not (_units_dir(home) / f"{unit_id}.json").exists():
+            return {"written": False, "already_applied": True,
+                    "error": f"unit {unit_id} is no longer queued: its result was "
+                             "already applied (or the unit_id is wrong). Do not "
+                             "push it again; claim the next unit."}
         # A thread_id the unit does not contain (a drainer typo: a stray trailing
         # "-", a doubled suffix) used to be accepted here and only caught in the
         # drain, which skips it and spends one of the unit's attempts. Reject it
@@ -1755,16 +1814,19 @@ def make_brain_enrich_advance(home: str):
 # say so.
 @tool(
     "brain_enrich_claim",
-    description="Atomically lease ONE enrichment unit and return its payload (kind + threads/items + context) in a single call — units+pull folded. For the enrich-batch drain loop: call it, extract per your system-prompt rules, brain_enrich_push, and repeat until it returns {\"empty\": true}. Concurrent drainers never get the same unit. Rules are omitted by default (they're in your prompt); pass with_rules=true only for a self-contained caller.",
+    description="Atomically lease ONE enrichment unit and return its payload (kind + threads/items + context) in a single call — units+pull folded. For the enrich-batch drain loop: call it, extract per your system-prompt rules, brain_enrich_push, and repeat until it returns {\"empty\": true}. The first claim returns a `drainer` token: pass it back as drainer=<token> on every later claim; after 5 units that drainer gets {\"empty\": true, \"cap_reached\": true}. Concurrent drainers never get the same unit. Rules are omitted by default (they're in your prompt); pass with_rules=true only for a self-contained caller.",
     input_schema={"type": "object", "properties": {
         "with_rules": {"type": "boolean",
                        "description": "inline the full extraction rules (default false; "
                                       "enrich-batch workers carry them in their prompt)"},
+        "drainer": {"type": "string",
+                    "description": "the `drainer` token your first claim returned; "
+                                   "omit it on your first claim only"},
     }},
     annotations=_lease("Claim one work unit"),
 )
 def make_brain_enrich_claim(home: str):
-    async def brain_enrich_claim(with_rules: bool = False) -> dict:
+    async def brain_enrich_claim(with_rules: bool = False, drainer: str = "") -> dict:
         """Atomically lease ONE ready unit and return its payload (units + pull,
         folded into a single call), or {"empty": true} when none is claimable.
 
@@ -1773,10 +1835,26 @@ def make_brain_enrich_claim(home: str):
         system prompt; a general-purpose caller may pass True to inline them.
         Lease acquisition is atomic (see _atomic_claim), so N concurrent drainers
         never take the same unit.
+
+        Every payload carries `drainer`: the token this caller passes back on
+        its next claim. A claim with no (or an unknown) token starts a new
+        drainer. Once a drainer has taken _DRAINER_CAP units the next claim
+        answers {"empty": true, "cap_reached": true} without leasing, so the
+        prompt's "stop on empty" ends it. One drainer is one sequential agent,
+        so its ledger needs no lock.
         """
         import json as _json
+        import secrets as _secrets
         import time as _time
         claims, now = _claims_dir(home), _time.time()
+        token = _clean_drainer(drainer)
+        taken = _drainer_count(home, token, now) if token else 0
+        if token and taken >= _DRAINER_CAP:
+            return {"empty": True, "cap_reached": True, "drainer": token,
+                    "note": f"This drainer has taken its {_DRAINER_CAP} units. Stop now; "
+                            "the coordinator starts another drainer if work remains."}
+        if not token:
+            token = _secrets.token_hex(4)
         try:
             files = sorted(_units_dir(home).glob("*.json"))
         except OSError:
@@ -1791,7 +1869,10 @@ def make_brain_enrich_claim(home: str):
                 continue                              # skip garbage without leasing
             if not _atomic_claim(claims, uid, now):
                 continue                              # lost the race; try the next
-            return _unit_payload(home, d, uid, with_rules)
+            _drainer_record(home, token, taken + 1, now)
+            out = _unit_payload(home, d, uid, with_rules)
+            out["drainer"] = token
+            return out
         return {"empty": True}
     return brain_enrich_claim
 
