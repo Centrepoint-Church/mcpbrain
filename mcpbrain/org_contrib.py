@@ -107,7 +107,7 @@ def _chunk_provenance(store, doc_id: str) -> tuple[bool, str]:
     """
     if not doc_id:
         return False, "unknown"
-    sql = "SELECT metadata, enrich_state FROM chunks WHERE doc_id=? LIMIT 1"
+    sql = "SELECT metadata, enrich_state, sensitive FROM chunks WHERE doc_id=? LIMIT 1"
     with store._connect() as db:
         r = db.execute(sql, (doc_id,)).fetchone()
     if r is None:
@@ -135,7 +135,10 @@ def _chunk_provenance(store, doc_id: str) -> tuple[bool, str]:
     # meeting guard below is the only reader of source_kind.
     skind = {"gmail": "email", "gdrive": "drive", "drive": "drive",
              "calendar": "calendar", "anarlog": "meeting"}.get(st, "unknown")
-    usable = r["enrich_state"] != "cold"
+    # A sensitive source (HR, legal, safeguarding; sensitivity.py) never backs
+    # a contribution to the shared org graph, even if it was enriched before
+    # it was marked.
+    usable = r["enrich_state"] != "cold" and not r["sensitive"]
     return usable, skind
 
 

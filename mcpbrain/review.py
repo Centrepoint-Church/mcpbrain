@@ -53,7 +53,9 @@ def _entity_sub(store, eid):
         mids = [m[0] for m in db.execute("SELECT message_id FROM email_entities WHERE entity_id=? LIMIT 5", (eid,)).fetchall()]
         spans = []
         for mid in mids:
-            row = db.execute("SELECT text FROM chunks WHERE doc_id=? LIMIT 1", (mid,)).fetchone()
+            # Sensitive sources never reach a drainer (sensitivity.py).
+            row = db.execute("SELECT text FROM chunks WHERE doc_id=? AND sensitive=0 "
+                             "LIMIT 1", (mid,)).fetchone()
             if row and row[0]:
                 spans.append(row[0][:400])
     return {"id": r[0], "name": r[1], "type": r[2], "org": r[3], "email_addr": r[4] or "",
@@ -72,7 +74,8 @@ def _action_sub(store, action_id):
             return None
         spans = []
         if r[3]:
-            row = db.execute("SELECT text FROM chunks WHERE doc_id=? LIMIT 1", (r[3],)).fetchone()
+            row = db.execute("SELECT text FROM chunks WHERE doc_id=? AND sensitive=0 "
+                             "LIMIT 1", (r[3],)).fetchone()
             if row and row[0]:
                 spans.append(row[0][:400])
         participants = db.execute(

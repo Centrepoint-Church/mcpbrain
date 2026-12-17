@@ -152,6 +152,11 @@
           <p>Skipped entirely, so they never reach search or the graph. Each skip is recorded under What changed.</p>
           <div class="fields" id="keep-index"></div>
         </div>
+        <div class="group">
+          <h3>Sensitive: HR, legal and safeguarding</h3>
+          <p>Indexed and found when you ask for them, but never brought up on their own: not added to your prompts, not sent for enrichment, not summarised into memory and not shared with your organisation. A whole email thread counts once any message in it matches.</p>
+          <div class="fields" id="keep-sensitive"></div>
+        </div>
       </div>
     </section>
 
@@ -622,20 +627,24 @@ const KEEP = [
   ["keep-graph", "generated_drive_folders", "Drive folders", "Documents in these folders, for example generated reports.", "Folder path, for example My Drive/Reports"],
   ["keep-index", "exclude_senders", "Senders", "Newsletters and notifications you never want in the brain.", "name@example.org"],
   ["keep-index", "exclude_labels", "Gmail labels", "Mail with any of these labels.", "Label name"],
+  ["keep-sensitive", "senders", "People and addresses", "Mail from, to or copied to these addresses or domains, for example your HR inbox.", "name@example.org", "sensitive"],
+  ["keep-sensitive", "gmail_labels", "Gmail labels", "Mail with any of these labels, including labels you add later.", "Label name", "sensitive"],
+  ["keep-sensitive", "drive_folders", "Drive folders", "Files in these folders and the folders inside them.", "Folder path, for example My Drive/HR", "sensitive"],
 ];
-function listField(key, label, help, placeholder){
-  const id = "kl-" + key;
+function listField(key, label, help, placeholder, block){
+  block = block || "ingest";
+  const id = "kl-" + block + "-" + key;
   const tags = el("div", {class: "tags"});
   const out = el("span", {class: "said", role: "status", hidden: true});
   const inp = el("input", {class: "input", type: "text", id: id, placeholder, autocomplete: "off", spellcheck: "false"});
-  const cur = () => ((settings && settings.ingest && settings.ingest[key]) || []);
+  const cur = () => ((settings && settings[block] && settings[block][key]) || []);
   function draw(){
     const list = cur();
     fill(tags, list.length ? list.map(v => el("span", {class: "tag"}, v + " ",
       el("button", {class: "tag__x", type: "button", text: "Remove", "aria-label": "Remove " + v,
         onclick: async (ev) => {
           ev.currentTarget.disabled = true;
-          if (await saveSettings({ingest: {[key]: cur().filter(x => x !== v)}}, out, "Removed and saved.")) draw();
+          if (await saveSettings({[block]: {[key]: cur().filter(x => x !== v)}}, out, "Removed and saved.")) draw();
           else ev.currentTarget.disabled = false;
         }}))) : el("span", {class: "muted small", text: "None yet."}));
   }
@@ -644,7 +653,7 @@ function listField(key, label, help, placeholder){
     if (!v) { inp.focus(); return; }
     if (cur().some(x => x.toLowerCase() === v.toLowerCase())) { said(out, "Not added: it is on the list already.", null); return; }
     btn.disabled = true;
-    if (await saveSettings({ingest: {[key]: [...cur(), v]}}, out, "Added and saved.")) { inp.value = ""; draw(); }
+    if (await saveSettings({[block]: {[key]: [...cur(), v]}}, out, "Added and saved.")) { inp.value = ""; draw(); }
     btn.disabled = false;
   }
   const btn = el("button", {class: "btn", type: "button", text: "Add", "aria-label": "Add to " + label, onclick: add});
@@ -656,6 +665,7 @@ function listField(key, label, help, placeholder){
 function renderKeepOut(){
   fill($("keep-graph"), KEEP.filter(k => k[0] === "keep-graph").map(k => listField(k[1], k[2], k[3], k[4])));
   fill($("keep-index"), KEEP.filter(k => k[0] === "keep-index").map(k => listField(k[1], k[2], k[3], k[4])));
+  fill($("keep-sensitive"), KEEP.filter(k => k[0] === "keep-sensitive").map(k => listField(k[1], k[2], k[3], k[4], k[5])));
 }
 
 // ---- automatic changes -----------------------------------------------------

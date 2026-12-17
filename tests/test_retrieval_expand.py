@@ -26,6 +26,8 @@ class _FakeStore:
         return self._threads.get(tid, [])
     def chunks_for_file(self, fid):
         return self._files.get(fid, [])
+    def sensitive_doc_ids(self, doc_ids):
+        return set()
 
 
 class _StoreWithMeta(_FakeStore):

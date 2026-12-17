@@ -762,7 +762,12 @@ class ControlServer:
                 q = (body.get("query") or "").strip()
                 limit = max(1, min(int(body.get("limit") or 5), 10))
                 expand = bool(body.get("expand"))
-                results = d.search(q, limit, expand=expand) if q else []
+                # Only brain_search names a mode; the prompt hook never does,
+                # so it gets "drop" (sensitive sources never injected).
+                mode = body.get("sensitive")
+                mode = mode if mode in ("stub", "include") else "drop"
+                kw = {"sensitive": mode} if mode != "drop" else {}
+                results = d.search(q, limit, expand=expand, **kw) if q else []
                 # Answer FIRST. The exposure INSERT waits on SQLite's single
                 # write lock, which a long bulk write can hold for longer than
                 # the hook's timeout. h_json writes the whole response (headers

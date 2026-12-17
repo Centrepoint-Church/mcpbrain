@@ -16,6 +16,9 @@ class _FakeStore:
     def vec_knn(self, qv, k):
         return self._knn[:k]
 
+    def sensitive_doc_ids(self, doc_ids):
+        return set()
+
 
 class _FakeEmbedder:
     dim = 4

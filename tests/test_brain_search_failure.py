@@ -28,7 +28,7 @@ class _Daemon:
         self.slow = slow
         self.released = threading.Event()
 
-    def search(self, q, limit, expand=False):
+    def search(self, q, limit, expand=False, sensitive="drop"):
         if self.slow:
             self.released.wait(30)  # bounded so a failing test cannot hang
         return [HIT]

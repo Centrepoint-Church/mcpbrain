@@ -2274,6 +2274,24 @@ class Store:
             db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_fts_stale "
                        "ON chunks(fts_context_version) WHERE embedded=1")
 
+            # --- sensitive sources (2026-12-17) --------------------------------
+            # HR, legal and safeguarding mail and files stay searchable on an
+            # explicit request but never flow anywhere automatically (prompt
+            # recall, enrichment drainers, consolidation, org sharing). The
+            # table is the truth, keyed by source_class.source_key (a Gmail
+            # thread, a Drive file, a note), so a whole thread is sensitive when
+            # any of its messages matches a rule. chunks.sensitive is its
+            # projection, kept by sensitivity.refresh, so every reader filters a
+            # bare column instead of re-deriving the key. See sensitivity.py.
+            db.execute(f"""CREATE TABLE IF NOT EXISTS sensitive_sources(
+                source_key TEXT PRIMARY KEY,
+                rule       TEXT NOT NULL,
+                marked_at  TEXT NOT NULL DEFAULT ''){_S}""")
+            if "sensitive" not in ch_cols:
+                db.execute("ALTER TABLE chunks ADD COLUMN sensitive INTEGER DEFAULT 0")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_sensitive "
+                       "ON chunks(rowid) WHERE sensitive=1")
+
             # --- B5 decay: strength + last_accessed on chunk_quality (Phase 2) -
             cq_cols = {row["name"] for row in
                        db.execute("PRAGMA table_info(chunk_quality)").fetchall()}
@@ -3817,8 +3835,11 @@ class Store:
         # Found and fixed 2026-08-03, before it had fired in production.
         #
         # Prioritised chunks (prioritise_chunks) come first, then newest-first.
+        # Sensitive chunks never go to enrichment drainers (sensitivity.py):
+        # a bare-column filter per row on the same index walk.
         sql = ("SELECT rowid,doc_id,text,metadata FROM chunks "
                "WHERE enriched=0 AND COALESCE(enrich_state,'') != 'cold' "
+               "AND sensitive=0 "
                "AND doc_id NOT LIKE 'enriched-%' "
                "ORDER BY priority DESC, rowid DESC")
         params: tuple = ()
@@ -6183,6 +6204,117 @@ class Store:
                 "failing": failing}
 
     # --- generic meta accessors -------------------------------------------
+
+    # --- sensitive sources (see sensitivity.py) --------------------------------
+
+    def sensitive_doc_ids(self, doc_ids) -> set:
+        """The subset of `doc_ids` whose chunk is marked sensitive."""
+        ids = [d for d in dict.fromkeys(doc_ids or []) if d]
+        out: set = set()
+        if not ids:
+            return out
+        with self._connect() as db:
+            for i in range(0, len(ids), 500):
+                part = ids[i:i + 500]
+                ph = ",".join("?" * len(part))
+                out.update(r[0] for r in db.execute(
+                    f"SELECT doc_id FROM chunks WHERE sensitive=1 AND doc_id IN ({ph})",
+                    part))
+        return out
+
+    def sensitive_keys(self) -> dict:
+        """{source_key: rule} for every marked source."""
+        with self._connect() as db:
+            return {r[0]: r[1] for r in db.execute(
+                "SELECT source_key, rule FROM sensitive_sources")}
+
+    def is_sensitive_key(self, key: str) -> bool:
+        if not key:
+            return False
+        with self._connect() as db:
+            return db.execute("SELECT 1 FROM sensitive_sources WHERE source_key=?",
+                              (key,)).fetchone() is not None
+
+    def set_sensitive_keys(self, rows: dict, *, replace_rules=None) -> int:
+        """Record {source_key: rule}. With `replace_rules` (a predicate over a
+        rule string), first delete every existing row whose rule it accepts,
+        so one rule family can be recomputed without touching the others.
+        Returns the number of rows written."""
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect(write=True) as db:
+            if replace_rules is not None:
+                stale = [r[0] for r in db.execute(
+                    "SELECT source_key, rule FROM sensitive_sources")
+                    if replace_rules(r[1]) and r[0] not in rows]
+                db.executemany("DELETE FROM sensitive_sources WHERE source_key=?",
+                               [(k,) for k in stale])
+            db.executemany(
+                "INSERT INTO sensitive_sources(source_key, rule, marked_at) "
+                "VALUES(?,?,?) ON CONFLICT(source_key) DO UPDATE SET rule=excluded.rule",
+                [(k, r, now) for k, r in rows.items() if k])
+        return len(rows)
+
+    def iter_chunk_meta(self, *, after_rowid: int = 0):
+        """Yield (rowid, doc_id, metadata dict) for chunks past `after_rowid`,
+        oldest first, streaming."""
+        with self._connect() as db:
+            for r in db.execute(
+                    "SELECT rowid, doc_id, metadata FROM chunks WHERE rowid>? "
+                    "ORDER BY rowid", (after_rowid,)):
+                try:
+                    meta = json.loads(r["metadata"] or "{}")
+                except (TypeError, ValueError):
+                    meta = {}
+                yield r["rowid"], r["doc_id"], meta if isinstance(meta, dict) else {}
+
+    def project_sensitive(self, doc_ids_on: set, *, full: bool) -> dict:
+        """Make chunks.sensitive equal the given set. `full` clears every flag
+        not in the set (a rules change can un-mark); otherwise only adds.
+        One transaction, so a reader never sees a half-applied projection."""
+        on = sorted(d for d in doc_ids_on if d)
+        with self._connect(write=True) as db:
+            cleared = 0
+            if full:
+                current = {r[0] for r in db.execute(
+                    "SELECT doc_id FROM chunks WHERE sensitive=1")}
+                off = current - set(on)
+                db.executemany("UPDATE chunks SET sensitive=0 WHERE doc_id=?",
+                               [(d,) for d in off])
+                cleared = len(off)
+            cur = db.executemany(
+                "UPDATE chunks SET sensitive=1 WHERE doc_id=? AND sensitive=0",
+                [(d,) for d in on])
+            return {"marked": cur.rowcount if cur.rowcount is not None else 0,
+                    "cleared": cleared}
+
+    def doc_ids_for_source_keys(self, keys) -> set:
+        """Every chunk doc_id whose source key is in `keys`: Gmail thread ids,
+        Drive file ids, message ids and note ids through the indexed metadata
+        paths, plus bare doc ids. Over-match is filtered by the caller with
+        source_class.source_key."""
+        keys = [k for k in dict.fromkeys(keys or []) if k]
+        out: set = set()
+        if not keys:
+            return out
+        paths = ("$.thread_id", "$.file_id", "$.message_id")
+        with self._connect() as db:
+            for i in range(0, len(keys), 400):
+                part = keys[i:i + 400]
+                ph = ",".join("?" * len(part))
+                for path in paths:
+                    out.update(r[0] for r in db.execute(
+                        f"SELECT doc_id FROM chunks WHERE {_meta_extract(path)} IN ({ph})",
+                        part))
+                out.update(r[0] for r in db.execute(
+                    f"SELECT doc_id FROM chunks WHERE doc_id IN ({ph})", part))
+                note_keys = [k for k in part if k.startswith("note-")]
+                if note_keys:
+                    nph = ",".join("?" * len(note_keys))
+                    out.update(r[0] for r in db.execute(
+                        f"SELECT doc_id FROM chunks WHERE doc_id LIKE 'note-%' AND "
+                        f"{_meta_extract('$.note_id')} IN ({nph})", note_keys))
+        return out
 
     def set_meta(self, k: str, v: str) -> None:
         """Insert or replace a key/value pair in the meta table."""

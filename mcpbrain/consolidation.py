@@ -439,6 +439,7 @@ def _episodic_chunks_for_consolidation(store, cap: int) -> list[dict]:
             "WHERE memory_type = 'episodic' "
             "  AND COALESCE(memory_tier, '') NOT IN ('hot', 'core') "
             "  AND embedded = 1 "
+            "  AND sensitive = 0 "   # never sent to claude -p (sensitivity.py)
             "  AND COALESCE(salience, 0.0) > 0.0 "
             "ORDER BY salience DESC "
             "LIMIT ?",
@@ -595,12 +596,13 @@ def chunks_for_proposal(store, doc_ids: list[str]) -> list[dict] | None:
     marks = ",".join("?" * len(doc_ids))
     with store._connect() as db:
         rows = {r["doc_id"]: r for r in db.execute(
-            f"SELECT doc_id, text, metadata, salience, memory_tier FROM chunks "
-            f"WHERE doc_id IN ({marks})", list(doc_ids)).fetchall()}
+            f"SELECT doc_id, text, metadata, salience, memory_tier, sensitive "
+            f"FROM chunks WHERE doc_id IN ({marks})", list(doc_ids)).fetchall()}
     cluster = []
     for d in doc_ids:
         r = rows.get(d)
-        if r is None or (r["memory_tier"] or "") in ("hot", "core"):
+        # A source that became sensitive since the proposal voids it.
+        if r is None or (r["memory_tier"] or "") in ("hot", "core") or r["sensitive"]:
             return None
         try:
             meta = _json.loads(r["metadata"] or "{}")

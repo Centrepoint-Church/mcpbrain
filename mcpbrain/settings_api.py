@@ -4,7 +4,7 @@ level deep into config.json.
 /api/config replaces a nested block wholesale and accepts any key; this does
 neither. A body naming any key outside the allowlist, or a value of the wrong
 type, is refused whole and config.json is left untouched. Nested blocks
-(ingest, sources, anarlog, auto_changes) merge into what is already there, so
+(ingest, sensitive, sources, anarlog, auto_changes) merge into what is already there, so
 saving one keep-out list keeps the others.
 
 Nothing here needs a daemon reload: every allowlisted key is read from config
@@ -19,6 +19,7 @@ from mcpbrain import config
 _SOURCES = ("gmail", "drive", "calendar")
 _INGEST_LISTS = ("generated_gmail_subject_prefixes", "generated_drive_folders",
                  "exclude_senders", "exclude_labels")
+_SENSITIVE_LISTS = ("senders", "gmail_labels", "drive_folders")
 _REVIEW_MIN, _REVIEW_MAX = 1, 500
 
 class SettingsError(ValueError):
@@ -47,6 +48,7 @@ _NESTED: dict[str, dict[str, Callable]] = {
     "sources": {k: _is_bool for k in _SOURCES},
     "anarlog": {"enabled": _is_bool},
     "ingest": {k: _is_str_list for k in _INGEST_LISTS},
+    "sensitive": {k: _is_str_list for k in _SENSITIVE_LISTS},
 }
 _TOP: dict[str, Callable] = {
     "review_max_apply_per_run": _is_review_cap,
@@ -58,6 +60,7 @@ _HINTS = {
     "sources": "true or false",
     "anarlog": "true or false",
     "ingest": "a list of strings",
+    "sensitive": "a list of strings",
 }
 
 
@@ -104,8 +107,15 @@ def get_settings(home) -> dict:
         "sources": {k: bool(src.get(k, True)) for k in _SOURCES},
         "anarlog": {"enabled": bool(anarlog.get("enabled", False))},
         "ingest": {k: config._ingest_list(home, k) for k in _INGEST_LISTS},
+        "sensitive": {k: _sensitive_list(cfg, k) for k in _SENSITIVE_LISTS},
         "owner_aliases": [str(a) for a in aliases] if isinstance(aliases, list) else [],
     }
+
+
+def _sensitive_list(cfg: dict, key: str) -> list[str]:
+    block = cfg.get("sensitive") if isinstance(cfg.get("sensitive"), dict) else {}
+    vals = block.get(key)
+    return [str(v).strip() for v in vals if str(v).strip()] if isinstance(vals, list) else []
 
 
 def apply_settings(home, body: dict) -> dict:

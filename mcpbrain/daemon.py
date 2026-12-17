@@ -842,6 +842,14 @@ def run_cycle(store, embedder, *, gmail_service=None, calendar_service=None,
         agent_errs.check_agent_errs(store, config.app_dir())
     except Exception as exc:
         log.warning("agent_errs scan failed (cycle continues): %s", exc)
+    # Sensitive sources: classify what sync just wrote BEFORE the enrichment
+    # producer below reads the backlog, so a new HR or legal message never
+    # reaches a drainer. refresh never raises (see sensitivity.refresh).
+    from mcpbrain import sensitivity
+    sens = sensitivity.refresh(store, str(config.app_dir()), gmail_service=gmail_service,
+                               bulk_section=bulk_section)
+    if sens.get("marked") or sens.get("cleared") or sens.get("error"):
+        log.info("sensitivity: %s", sens)
     if enrich_mode == "spool":
         # Change-driven re-extraction: trickle already-enriched chunks that predate
         # the current enrichment logic back through the queue, unless paused.
@@ -2337,8 +2345,16 @@ class Daemon:
             result = asyncio.run(result)
         return result
 
-    def search(self, query: str, limit: int = 5, *, expand: bool = False) -> list[dict]:
+    def search(self, query: str, limit: int = 5, *, expand: bool = False,
+               sensitive: str = "drop") -> list[dict]:
         """Semantic recall for the UserPromptSubmit hook (via /api/recall).
+
+        `sensitive` says what happens to a hit from a sensitive source
+        (sensitivity.py): "drop" (the default, and the prompt hook's: it is
+        never injected, nor counted by the off-topic gate), "stub" (brain_search:
+        the hit stays in its rank as a pointer with no text, title or sender,
+        flagged so the caller can ask the owner and search again with
+        include_sensitive) or "include" (the owner asked: full hit, flagged).
 
         Read-only and best-effort: returns compact {doc_id, score, distance,
         text, source} dicts (`source`: see mcpbrain.source_view.describe), or
@@ -2364,6 +2380,10 @@ class Daemon:
             # Same depth hybrid_search reads from vec_knn, so every hit the
             # vector ranker contributed has a measured distance below.
             knn = self._store.vec_knn(qv, max(FUSION_DEPTH, limit * 2))
+            if sensitive == "drop" and knn:
+                hidden = self._store.sensitive_doc_ids([d for d, _ in knn])
+                if hidden:
+                    knn = [(d, x) for d, x in knn if d not in hidden]
             if not knn or knn[0][1] > config.recall_max_distance(str(app_dir())):
                 return []  # nothing close enough -> off-topic -> inject nothing
             dist = {doc: d for doc, d in knn}
@@ -2397,6 +2417,18 @@ class Daemon:
         except Exception:  # noqa: BLE001 — recall must never raise into the prompt path
             log.warning("recall search failed for %r", query, exc_info=True)
             return []
+        try:
+            flagged = self._store.sensitive_doc_ids(
+                [c.get("doc_id") for c in hits if c.get("doc_id")])
+        except Exception:  # noqa: BLE001 — unknown sensitivity fails closed below
+            log.warning("recall sensitivity lookup failed", exc_info=True)
+            flagged = None
+        if flagged is None:
+            if sensitive != "include":
+                return []
+            flagged = set()
+        if sensitive == "drop" and flagged:
+            hits = [c for c in hits if c.get("doc_id") not in flagged]
         # B5: strengthen recalled chunks (update memory_strength + last_accessed)
         recalled_ids = [c.get("doc_id") for c in hits if c.get("doc_id")]
         if recalled_ids and config.decay_enabled(str(app_dir())):
@@ -2439,7 +2471,24 @@ class Daemon:
             out = maybe_expand(self._store, result_hits, home=home, expand=expand)
         except Exception:  # noqa: BLE001 — recall must never raise
             out = result_hits
-        return attach_sources(out, sources)
+        out = attach_sources(out, sources)
+        if flagged:
+            from mcpbrain.sensitivity import SOURCE_FLAG
+            for r in out:
+                if r.get("doc_id") not in flagged:
+                    continue
+                src = r.get("source") or {}
+                if sensitive == "stub":
+                    r["text"] = ""
+                    r["source"] = {k: src[k] for k in ("kind", "date") if k in src}
+                    r["withheld"] = ("Sensitive source (HR, legal or safeguarding). "
+                                     "Ask the owner before reading it; search again "
+                                     "with include_sensitive=true if they want it.")
+                # True means text was served (the session capture keys on it);
+                # a stub served nothing.
+                r.setdefault("source", {})[SOURCE_FLAG] = (
+                    "withheld" if sensitive == "stub" else True)
+        return out
 
     def _resolve_google_account(self, token_file) -> str:
         """Return the connected Google account email, resolving lazily.

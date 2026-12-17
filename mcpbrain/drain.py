@@ -880,6 +880,13 @@ def drain_captures(store, *, home=None, budget=None, bulk_section=None) -> int:
                         for doc_id, piece, meta in built:
                             if store.upsert_chunk(doc_id, piece, chash, meta):
                                 changed = True
+                    # A session that served a sensitive source (session_hooks
+                    # sets `sensitive`), or any note already marked, keeps its
+                    # mark on every piece this capture wrote.
+                    if env.get("sensitive") or store.is_sensitive_key(base_doc_id):
+                        from mcpbrain import sensitivity
+                        sensitivity.mark_source(store, base_doc_id,
+                                                sensitivity.SESSION_RULE)
                     if changed:
                         store.record_change("capture_ingest", ref_id=base_doc_id,
                                             summary=f"Saved note '{env['title'][:60]}'")

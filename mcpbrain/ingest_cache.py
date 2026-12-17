@@ -618,6 +618,22 @@ def try_import(store, fleet_storage, drive_id, file_id, content_hash, pin,
                             home=home)
 
 
+def _sensitive_file(store, file_id, chunks) -> bool:
+    """True when the file is a sensitive source (sensitivity.py): already
+    marked, or matching a rule now. Publishing can run inside the sync, before
+    this cycle's sensitivity refresh has seen the file, so the folder rule is
+    checked here directly. Fails closed."""
+    try:
+        if store.is_sensitive_key(file_id):
+            return True
+        from mcpbrain import config, sensitivity
+        rules = sensitivity.Rules.from_config(str(config.app_dir()))
+        return bool(rules) and any(
+            sensitivity.match(c.metadata or {}, rules) for c in chunks)
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def collect_chunks(store, file_id) -> list[CacheChunk]:
     """Build drive-neutral CacheChunks from a locally-embedded file. Strips the
     drive_id key so two publishers of the same file version emit byte-identical
@@ -713,6 +729,9 @@ def publish_file(store, fleet_storage, drive_id, file_id, content_hash, pin,
         return False
     chunks = collect_chunks(store, file_id)
     if not chunks:
+        return False
+    if _sensitive_file(store, file_id, chunks):
+        log.info("ingest_cache: %s is a sensitive source; not published", file_id)
         return False
     if (enrich is None and store.file_fully_enriched(file_id)
             and store.enrich_payload_covers_file(file_id)):

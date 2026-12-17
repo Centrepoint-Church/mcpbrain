@@ -133,26 +133,38 @@ def _queued_output_schema() -> dict:
         "when one exists. Treat a hit as a pointer: when the answer depends on the "
         "whole conversation or document, call brain_read with the hit's doc_id and "
         "scope='thread' (every message of the email thread, oldest first) or "
-        "scope='document' (the whole file / note / email message)."
+        "scope='document' (the whole file / note / email message). A hit from a "
+        "sensitive source (HR, legal, safeguarding) comes back as a pointer with "
+        "no text and `withheld` set; pass include_sensitive=true only when the "
+        "owner is asking for that material in this conversation, never in a "
+        "scheduled or background task."
     ),
     input_schema={
         "type": "object",
         "properties": {
             "query": {"type": "string"},
             "limit": {"type": "integer", "default": 10},
+            "include_sensitive": {
+                "type": "boolean", "default": False,
+                "description": "return sensitive hits in full; only when the owner "
+                               "asked for them in this conversation"},
         },
         "required": ["query"],
     },
     annotations=_ro("Search the brain"),
 )
 def make_brain_search(client):
-    async def brain_search(query: str, limit: int = 10) -> list[dict]:
+    async def brain_search(query: str, limit: int = 10,
+                           include_sensitive: bool = False) -> list[dict]:
         # Re-raises: [] is reserved for "nothing matched". The MCP dispatch turns
         # a failure into a readable isError result (mcp_server._search_or_fail).
         # to_thread: recall is a blocking urllib call that can take tens of
         # seconds under load, and must not stall the server's event loop.
         import asyncio
         try:
+            if include_sensitive:
+                return await asyncio.to_thread(client.recall, query, limit,
+                                               include_sensitive=True)
             return await asyncio.to_thread(client.recall, query, limit)
         except Exception:
             _log.exception("brain_search failed for query %r", query)

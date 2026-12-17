@@ -129,6 +129,9 @@ def test_daemon_recall_knn_uses_fusion_depth(tmp_path, monkeypatch):
             asked.append(k)
             return [("d1", 0.5)]
 
+        def sensitive_doc_ids(self, doc_ids):
+            return set()
+
     class _E:
         dim = 4
 

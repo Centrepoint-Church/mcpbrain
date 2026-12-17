@@ -67,15 +67,25 @@ def _stitch_with_gaps(chunks: list[dict]) -> str:
     return "".join(parts)
 
 
+def _not_sensitive(store, chunks: list[dict]) -> list[dict]:
+    """Drop chunks of sensitive sources (sensitivity.py). Expansion only runs
+    for the prompt hook, which never injects them. Fails closed."""
+    try:
+        hidden = store.sensitive_doc_ids([c.get("doc_id") for c in chunks])
+    except Exception:  # noqa: BLE001
+        return []
+    return [c for c in chunks if c.get("doc_id") not in hidden]
+
+
 def expand_parent(store, group: dict, *, window_n: int, short_doc_max_chunks: int) -> str:
     kind, key = group["kind"], group["key"]
     if kind == "thread":
         # Superseded draft versions are out of recall, expansion included.
-        chunks = _by_date([c for c in store.thread_chunks(key)
+        chunks = _by_date([c for c in _not_sensitive(store, store.thread_chunks(key))
                            if not (c.get("metadata") or {}).get("superseded")])
         return _JOIN.join(c["text"] for c in chunks)
     if kind == "file":
-        chunks = store.chunks_for_file(key)  # already sorted by idx
+        chunks = _not_sensitive(store, store.chunks_for_file(key))  # sorted by idx
         if len(chunks) <= short_doc_max_chunks:
             return _JOIN.join(c["text"] for c in chunks)
         # large file: contiguous span-stitch around each hit index

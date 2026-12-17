@@ -97,6 +97,16 @@ mcpbrain ships to other users as a **Claude Code plugin + a pip-installable pack
   graph; `sessions.event_id` is anarlog's own key, not the Google event id.
 - Org contribution fails closed when a relation's source chunk is gone.
 
+**Sensitive sources** (`sensitivity.py`)
+- A sensitive source (owner rules: senders, Gmail labels, Drive folders) is
+  marked per `source_key`, so a whole thread is sensitive. It stays searchable on
+  request (`brain_search include_sensitive`, `brain_read`) and never flows
+  automatically: not prompt recall, drainers, consolidation, the salience LLM,
+  org contribution or the ingest cache. Any new automatic reader of chunk text
+  filters `chunks.sensitive=0`, or fails closed when it cannot tell.
+- `brain_search` withholds sensitive hits as text-less stubs by default; a served
+  one carries `source.sensitive: true`, which marks the session note.
+
 **Chunks and embedding**
 - Measure "too long" as the prefixed passage, `embed.passage_over_window`.
 - Embedding runs at most `embed.PASSAGE_BATCH` passages per ONNX call, one bulk batch at a

@@ -193,7 +193,8 @@ class ControlClient:
     def status(self) -> dict:
         return self._request("/api/status")
 
-    def recall(self, query: str, limit: int = 10) -> list[dict]:
+    def recall(self, query: str, limit: int = 10, *,
+               include_sensitive: bool = False) -> list[dict]:
         """Semantic search via the daemon (embeds server-side).
 
         Raises DaemonUnavailable / DaemonTimeout instead of returning []: an
@@ -205,8 +206,11 @@ class ControlClient:
         live store, recall took 13-24s while the daemon was embedding new
         chunks (0.7s idle), so 5s timed out every search under load.
         """
+        # brain_search never drops a sensitive hit silently: by default it is
+        # a text-less pointer ("stub"); include_sensitive returns it whole.
         r = self._request("/api/recall", method="POST",
-                          body={"query": query, "limit": limit},
+                          body={"query": query, "limit": limit,
+                                "sensitive": "include" if include_sensitive else "stub"},
                           timeout=self.TOOL_CALL_TIMEOUT_S)
         return r.get("results", [])
 

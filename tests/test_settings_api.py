@@ -101,10 +101,11 @@ def test_get_returns_every_allowlisted_key_with_effective_value(home):
         "generated_gmail_subject_prefixes": ["[Acme digest]"],
         "generated_drive_folders": ["Acme/Reports"],
         "exclude_senders": [], "exclude_labels": []}
+    assert got["sensitive"] == {"senders": [], "gmail_labels": [], "drive_folders": []}
     assert got["owner_aliases"] == []
     assert "start_at_login" not in got
     assert set(got) == {"auto_changes", "review_max_apply_per_run", "sources", "anarlog",
-                        "ingest", "owner_aliases"}
+                        "ingest", "sensitive", "owner_aliases"}
 
 
 def test_post_returns_the_new_settings(home):

@@ -429,6 +429,14 @@ def read_scoped(store, doc_id: str, scope: str, *, max_chars: int | None = None,
     mc = max(READ_MAX_CHARS_MIN, min(mc, READ_MAX_CHARS_MAX))
     text, start, next_offset = _page(full, int(offset or 0), mc)
     out["source"] = {k: v for k, v in src.items() if v not in ("", None)}
+    # An explicit read is the owner's request, so a sensitive source is served,
+    # but flagged: the session capture keys on the flag (sensitivity.py).
+    try:
+        if store.sensitive_doc_ids([real_id]):
+            from mcpbrain.sensitivity import SOURCE_FLAG
+            out["source"][SOURCE_FLAG] = True
+    except Exception:  # noqa: BLE001 — the flag is a marker, not a gate
+        pass
     out.update({"offset": start, "next_offset": next_offset,
                 "total_chars": len(full), "text": text})
     return out

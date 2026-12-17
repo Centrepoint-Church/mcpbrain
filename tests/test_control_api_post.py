@@ -37,7 +37,8 @@ class FakeDaemon:
     def start_auth(self):
         self.auth = True
 
-    def search(self, query, limit=5, *, expand=False):
+    def search(self, query, limit=5, *, expand=False, sensitive="drop"):
+        self.last_sensitive = sensitive
         self.last_expand = expand
         self.last_limit = limit
         return ([{"doc_id": "d1", "score": 1.0, "text": f"hit for {query}"}]
@@ -140,6 +141,24 @@ def test_recall_endpoint_forwards_expand(tmp_path):
 
         _post(base + "/api/recall", srv.token, {"query": "x"})
         assert d.last_expand is False
+    finally:
+        srv.stop()
+
+
+def test_recall_endpoint_sensitive_mode(tmp_path):
+    """Only brain_search names a sensitive mode ("stub" or "include"); the
+    prompt hook names none and anything unknown falls back to "drop", so a
+    sensitive source is never injected into a prompt."""
+    d = FakeDaemon()
+    srv = ControlServer(d, home=str(tmp_path))
+    srv.start()
+    try:
+        base = f"http://127.0.0.1:{srv.port}"
+        for sent, got in ((None, "drop"), ("stub", "stub"), ("include", "include"),
+                          ("everything", "drop")):
+            body = {"query": "x"} if sent is None else {"query": "x", "sensitive": sent}
+            _post(base + "/api/recall", srv.token, body)
+            assert d.last_sensitive == got
     finally:
         srv.stop()
 

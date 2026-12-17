@@ -27,6 +27,7 @@ All are best-effort and never hard-fail a session.
 from __future__ import annotations
 
 import json
+import re
 import logging
 import sys
 import urllib.request
@@ -371,6 +372,27 @@ def _read_transcript_turns(transcript_path: str) -> list[tuple[str, str]]:
     return _read_transcript(transcript_path)[0]
 
 
+# A served sensitive hit or read carries `"sensitive": true` in its source
+# block (daemon.search include mode, source_view.read_scoped); a withheld stub
+# carries `"sensitive": "withheld"` and served nothing. In the transcript the
+# tool result is JSON inside a JSON string, so the quotes may be escaped.
+_SERVED_SENSITIVE = re.compile(r'\\?"sensitive\\?"\s*:\s*true')
+
+
+def _served_sensitive(transcript_path: str) -> bool:
+    """True when any tool result in the transcript served a sensitive source,
+    so the session note (which may quote it) must be marked sensitive too.
+    Fails closed: an unreadable transcript counts as served."""
+    try:
+        with open(transcript_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if "tool_result" in line and _SERVED_SENSITIVE.search(line):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
 def _capture_session(home: str, transcript_path: str, *, session_id: str,
                      source: str, tags: str = "session") -> None:
     """Queue an ingest capture of a conversation.
@@ -420,6 +442,8 @@ def _capture_session(home: str, transcript_path: str, *, session_id: str,
     }
     if sid:
         envelope["claude_session_id"] = sid
+    if _served_sensitive(transcript_path):
+        envelope["sensitive"] = True
     try:
         write_capture(home, envelope)
     except (ValueError, OSError):

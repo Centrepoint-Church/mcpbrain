@@ -784,6 +784,50 @@ for text that was in the store.
   (`b481215a`; system python3 cannot import the uv-installed package, so the reference-gardener
   skipped every week); brain_enrich_push rejects thread_ids not in the unit (`e524fa62`).
 
+## Sensitive sources and the drainer cap (2026-12-17, NOT released)
+
+Why: a drainer report listed HR reviews, contracts, conveyancing identity
+documents, legal advice and safeguarding records in the enrichment queue, and
+in the same session the prompt hook injected a staff member's full annual
+review as "possibly relevant" context. Nothing classified content by
+sensitivity; the only controls were the ingest keep-out lists, which remove mail
+from the brain entirely. The owner now leads HR, so that mail must stay findable.
+
+- **Sensitive sources** (`sensitivity.py`). Owner rules in config
+  `sensitive.{senders,gmail_labels,drive_folders}` (console: Settings, "Sensitive:
+  HR, legal and safeguarding"). A match marks the whole source
+  (`source_class.source_key`: Gmail thread, Drive file, note) in
+  `sensitive_sources`; `chunks.sensitive` is its projection. `refresh` runs every
+  cycle after sync and before the enrichment producer: incremental over new
+  chunks, a full recompute when the metadata rules change, and a Gmail
+  `label:"X"` thread lookup at most hourly (labels applied after ingest count;
+  the history sync only sees new messages). A Gmail failure keeps the old marks.
+- **Gates.** Prompt recall drops sensitive hits before the off-topic gate and
+  never stitches them in by expansion. `brain_search` returns a text-less
+  pointer (`withheld`, `source.sensitive: "withheld"`, no title or sender) unless
+  `include_sensitive=true`; a served hit or a `brain_read` carries
+  `source.sensitive: true`. Not sent to drainers (`unenriched_chunks`, review
+  packet spans, thread synthesis), consolidation (selection and proposal
+  re-read), the salience LLM, org contribution (`_chunk_provenance` unusable)
+  or the shared-drive ingest cache (checked against the rules at publish time,
+  because publishing can run inside the sync before the refresh).
+- **Session notes.** A session whose transcript holds a tool result with
+  `"sensitive": true` is captured marked (rule `session`), and stays marked on
+  every later capture, so what the owner read on purpose cannot come back
+  through recall of the session. An unreadable transcript counts as served.
+- **Left as is.** Actions and graph facts extracted before a source was marked
+  stay (they are the owner's own tasks); the org outbox holds only HMAC refs
+  and names, and nothing new from a marked source joins it. A new message in a
+  marked thread is unflagged between its sync write and the refresh a moment
+  later in the same cycle.
+- **Drainer cap.** `brain_enrich_claim` returns a `drainer` token and refuses
+  a sixth claim for it (`{"empty": true, "cap_reached": true}`); the cap used to
+  live only in the prompt and drainers overran it. `brain_enrich_push` refuses a
+  unit that is no longer queued (`already_applied`): the drain deletes a unit
+  once applied, so that push would re-apply it.
+
+---
+
 ## Shipping caveats
 
 - **Current state (2026-11-10): the four version files (+ `uv.lock`) are at

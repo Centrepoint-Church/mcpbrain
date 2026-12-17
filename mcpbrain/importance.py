@@ -314,7 +314,15 @@ def run_salience_pass(store, home: str, *, cap: int = 500) -> dict:
     if config.importance_llm_enabled(home):
         # Blend an LLM poignancy score into only the top-K structural items —
         # bounded cost, maximal signal where it matters most.
-        for c, s in sorted(scored, key=lambda x: -x[1])[:_LLM_BLEND_TOPK]:
+        # Sensitive chunks are never sent to claude -p (sensitivity.py); they
+        # keep their structural score.
+        try:
+            hidden = store.sensitive_doc_ids([c.get("doc_id") for c, _ in scored])
+        except Exception:  # noqa: BLE001 — unknown sensitivity: send nothing
+            hidden = None
+        eligible = [] if hidden is None else [
+            (c, s) for c, s in scored if c.get("doc_id") not in hidden]
+        for c, s in sorted(eligible, key=lambda x: -x[1])[:_LLM_BLEND_TOPK]:
             llm = score_llm(c.get("text") or "")
             if llm is not None:
                 c["_blended"] = max(_MIN, min(_MAX, round(0.6 * s + 0.4 * llm, 2)))

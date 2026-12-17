@@ -26,6 +26,8 @@ def build_synthesis_requests(store, *, min_emails: int = 5, limit: int = 50) -> 
     threads = store.threads_needing_summary(min_emails)[:limit]
     requests = []
     for t in threads:
+        if store.is_sensitive_key(t["thread_id"]):
+            continue  # sensitive sources never reach a drainer (sensitivity.py)
         email_summaries = store.thread_summary_digest(t["thread_id"], max_chars=None)
         if not email_summaries:
             continue  # skip threads with no per-message summaries
