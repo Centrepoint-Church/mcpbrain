@@ -8,6 +8,28 @@ date order; each carries its own date.
 
 ---
 
+## 0.7.154 released (2026-12-17) — sensitive sources, drainer cap
+
+Source `09f305b4`, gh-pages `75857230`, plugin `48dfd3a`. CI green on the release
+commit; full suite **5907 passed** under the lock and under the fleet's resolved
+set (re-resolved through the published index: identical). Published wheel
+byte-identical to the build. Installed from the index: `/api/status` 0.7.154,
+doctor integrity ok, 0 need action. Contents: see "Sensitive sources and the
+drainer cap" below.
+
+- **fastembed 0.10.0 reaches the fleet** (`fastembed>=0.3` is unbounded; the lock
+  has 0.8.0). It hands `onnx_embed` a pre-tokenised `TokenBatch`, which broke only
+  the batch-cap test's spy (`len()`); production slices passages into
+  `PASSAGE_BATCH` itself, so the cap held. bge-small passage and query vectors are
+  identical between 0.8.0 and 0.10.0 (cosine 1.0 on all probes), so stored
+  vectors stay valid. Not bounded: it did not bite. The spy now counts both forms.
+- On this install the HR sender rule marked 276 threads (875 chunks) on the
+  first cycle; prompt recall for an HR query returned no sensitive hit and
+  `brain_search` returned 3 withheld stubs. A pre-change store copy was kept at
+  `brain.pre-sensitive-2026-12-17.sqlite3` (integrity ok).
+
+---
+
 ## 0.7.152 released (2026-11-24) — fleet-report, control-API log noise, dev_reinstall
 
 Source `61f402dd` (fixes `ca3dbf12`), gh-pages `7dc3a7ea`, plugin `c9f7b40`. CI
